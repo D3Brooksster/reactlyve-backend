@@ -4,6 +4,7 @@ import multer from 'multer';
 import { v2 as cloudinary } from 'cloudinary';
 import { Readable } from 'stream';
 import { query } from '../config/database.config';
+import { inTransaction } from '../utils/transaction';
 import crypto from 'crypto';
 import "dotenv/config";
 import { AppUser } from '../entity/User'; // Changed User to AppUser
@@ -51,6 +52,11 @@ const generateShareableLink = (): { link: string; id: string } => {
   const uniqueId = crypto.randomBytes(8).toString('hex');
   return { link: `${baseUrl}/m/${uniqueId}`, id: uniqueId };
 };
+
+// Older messages have only a URL. Keep their lookup working, but don't
+// expose a revoked URL marker as a shareable link in message responses.
+const visibleShareableLink = (url: string | null) =>
+  url?.startsWith('revoked:') ? null : url;
 
 const sanitizeTitle = (title: string): string =>
   title
@@ -432,6 +438,7 @@ export const getAllMessages = async (req: Request, res: Response): Promise<void>
 
           return {
             ...msg,
+            shareablelink: visibleShareableLink(msg.shareablelink),
             mediaSize: msg.media_size,
             reactions: reactionMap[msg.id] || [],
             reactions_used,
@@ -532,6 +539,7 @@ export const getMessageById = async (req: Request, res: Response): Promise<void>
 
     res.status(200).json({
       ...message,
+      shareablelink: visibleShareableLink(message.shareablelink),
       reaction_length: message.reaction_length, // Ensure reaction_length is in the response
       mediaSize: message.media_size,
       createdAt: new Date(message.createdat).toISOString(),
@@ -645,7 +653,7 @@ export const updateMessage = async (req: Request, res: Response): Promise<void> 
       imageUrl: updatedMessage.imageurl,
       mediaType: updatedMessage.mediatype,
       mediaSize: updatedMessage.media_size,
-      shareableLink: updatedMessage.shareablelink,
+      shareableLink: visibleShareableLink(updatedMessage.shareablelink),
       passcode: updatedMessage.passcode,
       reactionLength: updatedMessage.reaction_length,
       createdAt: new Date(updatedMessage.createdat).toISOString(),
@@ -734,19 +742,36 @@ export const deleteMessageLink = async (req: Request, res: Response): Promise<vo
     return;
   }
   const user = req.user as AppUser;
-  const { rows } = await query(
-    'SELECT ml.message_id, m.senderid FROM message_links ml JOIN messages m ON ml.message_id = m.id WHERE ml.link_id = $1',
-    [linkId]
-  );
-  if (!rows.length) {
-    res.status(404).json({ error: 'Link not found' });
+  const result = await inTransaction(async client => {
+    // Lock the parent first, as in initReaction, then recheck the link on delete.
+    const { rows } = await client.query(
+      `SELECT m.id, m.senderid FROM messages m
+       JOIN message_links ml ON ml.message_id = m.id
+       WHERE ml.link_id = $1 FOR UPDATE OF m`,
+      [linkId]
+    );
+    if (!rows.length) return 404;
+    if (rows[0].senderid !== user.id) return 403;
+
+    const removed = await client.query(
+      'DELETE FROM message_links WHERE link_id = $1 AND message_id = $2',
+      [linkId, rows[0].id]
+    );
+    if (!removed.rowCount) return 404;
+
+    // Invalidate the original URL even if FRONTEND_URL has since changed.
+    // A unique non-URL value also works with legacy NOT NULL/UNIQUE columns.
+    await client.query(
+      `UPDATE messages SET shareablelink = 'revoked:' || id::text, updatedat = NOW()
+       WHERE id = $1 AND right(shareablelink, length($2::text) + 3) = '/m/' || $2`,
+      [rows[0].id, linkId]
+    );
+    return 200;
+  });
+  if (result !== 200) {
+    res.status(result).json({ error: result === 403 ? 'Forbidden' : 'Link not found' });
     return;
   }
-  if (rows[0].senderid !== user.id) {
-    res.status(403).json({ error: 'Forbidden' });
-    return;
-  }
-  await query('DELETE FROM message_links WHERE link_id = $1', [linkId]);
   res.status(200).json({ success: true });
 };
 
@@ -1221,6 +1246,11 @@ export const recordMediaReply = async (req: Request, res: Response): Promise<voi
       return;
     }
 
+    if (text && text.length > 500) {
+      res.status(400).json({ error: 'Reply text too long' });
+      return;
+    }
+
     const reactionRes = await query('SELECT messageid FROM reactions WHERE id = $1', [reactionId]);
     if (!reactionRes.rows.length) {
       res.status(404).json({ error: 'Reaction not found' });
@@ -1246,21 +1276,39 @@ export const recordMediaReply = async (req: Request, res: Response): Promise<voi
       ? Math.round(uploadResult.duration)
       : 0;
 
-    if (text && text.length > 500) {
-      res.status(400).json({ error: 'Reply text too long' });
-      return;
+    let writesComplete = false;
+    try {
+      await inTransaction(async client => {
+        const reply = await client.query(
+          `INSERT INTO replies (reactionid, text, mediaurl, mediatype, thumbnailurl, duration, createdat, updatedat)
+           VALUES ($1, $2, $3, $4, $5, $6, NOW(), NOW())`,
+          [reactionId, text, mediaUrl, mediatype, thumbnailUrl, duration]
+        );
+        if (reply.rowCount !== 1) throw new Error('Reply insert failed');
+        const parent = await client.query('UPDATE messages SET isreply = true WHERE id = $1', [messageId]);
+        if (parent.rowCount !== 1) throw new Error('Reply parent update failed');
+        writesComplete = true;
+      });
+    } catch (writeError) {
+      try {
+        // COMMIT can succeed even if its acknowledgement is lost. Never remove
+        // a referenced video, or guess if the database is still unavailable.
+        if (writesComplete) {
+          const saved = await query(
+            'SELECT 1 FROM replies WHERE reactionid = $1 AND mediaurl = $2 LIMIT 1',
+            [reactionId, mediaUrl]
+          );
+          if (saved.rows.length) {
+            res.status(200).json({ success: true });
+            return;
+          }
+        }
+        await deleteFromCloudinary(mediaUrl);
+      } catch (cleanupError) {
+        console.error('Failed to reconcile uploaded reply media:', cleanupError);
+      }
+      throw writeError;
     }
-
-    await query(
-      `INSERT INTO replies (reactionid, text, mediaurl, mediatype, thumbnailurl, duration, createdat, updatedat)
-       VALUES ($1, $2, $3, $4, $5, $6, NOW(), NOW())`,
-      [reactionId, text, mediaUrl, mediatype, thumbnailUrl, duration]
-    );
-
-    // mark parent message as having replies
-    query('UPDATE messages SET isreply = true WHERE id = $1', [messageId]).catch(err => {
-      console.error('Failed to update isreply for message after media reply:', err);
-    });
 
     res.status(200).json({ success: true });
     return;
@@ -1427,220 +1475,103 @@ export const deleteMessageAndReaction = async (req: Request, res: Response): Pro
 };
 
 export const initReaction = async (req: Request, res: Response): Promise<void> => {
-  const { messageId } = req.params; // This is actual_message_id
+  const { messageId } = req.params;
   const { sessionid, name, linkId } = req.body;
-
-  console.log("[InitReactionLog] Entering function. messageId:", messageId, "sessionid:", sessionid);
-
-  if (!sessionid) {
-    // Session ID is still crucial for the specific purpose of initReaction if it's meant to be idempotent per session
-    // However, if general limits are hit, this specific session check might be secondary.
-    // For now, let's keep this check early if it's a hard requirement for the endpoint's contract.
-    // Re-evaluating: The task asks for general limits to be checked first.
-    // So, sessionid check can be done later, or only if limits pass.
-    // For now, let's proceed with limit checks. SessionID will be used at insertion.
+  if (typeof sessionid !== 'string' || !sessionid.trim()) {
+    res.status(400).json({ error: 'Missing session ID' });
+    return;
   }
 
   try {
-    // 1. Fetch Message Details (including senderid and max_reactions_allowed)
-    const messageQueryText = `
-      SELECT
-        id AS actual_message_id,
-        senderid,
-        max_reactions_allowed
-      FROM messages
-      WHERE id = $1`; // Using messageId directly as it's the UUID from params
-    const messageResult = await query(messageQueryText, [messageId]);
+    const result = await inTransaction(async client => {
+      // Serialize initializations for this message, including retries without a link.
+      const { rows: [message] } = await client.query(
+        'SELECT senderid, max_reactions_allowed FROM messages WHERE id = $1 FOR UPDATE',
+        [messageId]
+      );
+      if (!message) return { status: 404, body: { error: 'Message not found.' } };
 
-    if (messageResult.rows.length === 0) {
-      console.log(`[InitReactionLog] Message not found for ID: ${messageId}`);
-      res.status(404).json({ error: 'Message not found.' });
-      return;
-    }
-    const messageDetails = messageResult.rows[0];
-    // actualMessageId is messageId from params
-    const messageSenderId = messageDetails.senderid;
-    console.log("[InitReactionLog] Fetched messageDetails:", { id: messageId, senderid: messageSenderId, max_reactions_allowed: messageDetails.max_reactions_allowed });
-
-    // If a linkId was provided, verify it and mark viewed if onetime
-    if (linkId) {
-      const linkRes = await query('SELECT onetime, viewed FROM message_links WHERE link_id = $1 AND message_id = $2', [linkId, messageId]);
-      if (!linkRes.rows.length) {
-        res.status(404).json({ error: 'Link not found' });
-        return;
-      }
-      const link = linkRes.rows[0];
-      if (link.onetime && link.viewed) {
-        res.status(403).json({ error: 'Link expired' });
-        return;
-      }
-      if (link.onetime && !link.viewed) {
-        await query('UPDATE message_links SET viewed = true, updated_at = NOW() WHERE link_id = $1', [linkId]);
-      }
-    }
-
-    // 2. Fetch Message Sender's User Details
-    const senderQueryText = `
-      SELECT
-        id,
-        max_reactions_per_month,
-        reactions_received_this_month,
-        last_usage_reset_date,
-        current_messages_this_month -- needed for shared reset logic
-      FROM users
-      WHERE id = $1`;
-    const senderResult = await query(senderQueryText, [messageSenderId]);
-
-    if (senderResult.rows.length === 0) {
-      console.error(`[InitReactionLog] CRITICAL: Sender user not found for id: ${messageSenderId} (messageId: ${messageId})`);
-      res.status(500).json({ error: 'Failed to retrieve message sender details.' });
-      return;
-    }
-    const messageSender: AppUser = senderResult.rows[0] as AppUser;
-    console.log("[InitReactionLog] Fetched messageSender (before reset check):", JSON.stringify(messageSender));
-
-    // 3. Sender's Monthly Usage Reset Logic
-    const now = new Date();
-    let needsReset = false;
-    if (messageSender.last_usage_reset_date === null || messageSender.last_usage_reset_date === undefined) {
-      needsReset = true;
-    } else {
-      const resetDate = new Date(messageSender.last_usage_reset_date);
-      if (!isNaN(resetDate.getTime())) {
-        const resetYear = resetDate.getFullYear();
-        const resetMonth = resetDate.getMonth();
-        const currentYear = now.getFullYear();
-        const currentMonth = now.getMonth();
-        if (resetYear < currentYear || (resetYear === currentYear && resetMonth < currentMonth)) {
-          needsReset = true;
-        }
-      } else {
-        console.error(`[InitReactionLog] Message sender ${messageSender.id} has an invalid last_usage_reset_date: ${messageSender.last_usage_reset_date}`);
-        needsReset = true;
-      }
-    }
-
-    if (needsReset) {
-      try {
-        const resetResult = await query(
-         `UPDATE users SET current_messages_this_month = 0, reactions_received_this_month = 0, last_usage_reset_date = NOW() WHERE id = $1 RETURNING *`,
-         [messageSender.id]
+      let link;
+      if (linkId) {
+        const linkResult = await client.query(
+          'SELECT onetime, viewed FROM message_links WHERE link_id = $1 AND message_id = $2 FOR UPDATE',
+          [linkId, messageId]
         );
-        if (resetResult.rows.length > 0) {
-            const updatedSender = resetResult.rows[0];
-            messageSender.reactions_received_this_month = updatedSender.reactions_received_this_month;
-            messageSender.current_messages_this_month = updatedSender.current_messages_this_month;
-            messageSender.last_usage_reset_date = updatedSender.last_usage_reset_date;
-            console.log("[InitReactionLog] MessageSender after successful reset and in-memory update:", JSON.stringify(messageSender));
-        } else {
-            console.error(`[InitReactionLog] CRITICAL: Failed to get RETURNING data for sender ${messageSender.id} after reset attempt.`);
-            res.status(500).json({ error: 'Failed to confirm sender usage data reset. Please try again.' });
-            return;
-        }
-      } catch (dbError) {
-        console.error(`[InitReactionLog] Failed to reset monthly counts for sender ${messageSender.id}:`, dbError);
-        res.status(500).json({ error: 'Failed to update sender usage data.' });
-        return;
+        link = linkResult.rows[0];
+        if (!link) return { status: 404, body: { error: 'Link not found' } };
       }
-    }
 
-    // 4. Check Sender's Monthly Received Reactions Limit
-    const currentReceived = messageSender.reactions_received_this_month ?? 0;
-    const maxCanReceive = messageSender.max_reactions_per_month;
-    if (typeof maxCanReceive === 'number' &&
-        maxCanReceive >= 0 &&
-        currentReceived >= maxCanReceive) {
-      console.log("[InitReactionLog] Sender monthly received limit reached. Blocking reaction init."); // Retained: Operational log
-      res.status(403).json({ error: 'This user can no longer receive reaction at this time (limit reached).' });
-      return;
-    }
-
-    // 5. Check Per-Message Reaction Limit
-    if (typeof messageDetails.max_reactions_allowed === 'number' && messageDetails.max_reactions_allowed >= 0) {
-      const reactionCountResult = await query('SELECT COUNT(*) FROM reactions WHERE messageid = $1', [messageId]);
-      const current_reaction_count_for_message = parseInt(reactionCountResult.rows[0]?.count || '0', 10);
-      const isLimitExceeded = current_reaction_count_for_message >= messageDetails.max_reactions_allowed;
-
-      if (isLimitExceeded) {
-        console.log("[InitReactionLog] Per-message limit reached. Blocking reaction init."); // Retained: Operational log
-        res.status(403).json({ error: 'This user can no longer receive reaction at this time (limit reached).' });
-        return;
+      // A lost acknowledgement must not cost another use or another quota slot.
+      const { rows: [existing] } = await client.query(
+        'SELECT id FROM reactions WHERE messageid = $1 AND sessionid = $2',
+        [messageId, sessionid]
+      );
+      if (existing) return { status: 200, body: { reactionId: existing.id } };
+      if (link?.onetime && link.viewed) {
+        return { status: 403, body: { error: 'Link expired' } };
       }
-    }
 
-    // 6. Existing Logic (Session ID check & Reaction Creation)
-    // Moved session ID check here, as per instruction "Perform general limit checks *before* the session ID check"
-    if (!sessionid) { // Now checking sessionid after limit checks
-        console.log("[InitReactionLog] Missing session ID after passing limit checks.");
-        res.status(400).json({ error: 'Missing session ID' });
-        return;
-    }
-    console.log("[InitReactionLog] Passed all limit checks. Proceeding with session ID check for messageId:", messageId, "sessionid:", sessionid);
+      // Lock the shared monthly quota across all of this sender's messages.
+      const { rows: [sender] } = await client.query(
+        `SELECT id, max_reactions_per_month, reactions_received_this_month, last_usage_reset_date
+         FROM users WHERE id = $1 FOR UPDATE`,
+        [message.senderid]
+      );
+      if (!sender) throw new Error('Message sender not found');
 
-    const { rows: existing } = await query(
-      `SELECT id FROM reactions WHERE messageid = $1 AND sessionid = $2`,
-      [messageId, sessionid]
-    );
-
-    if (existing.length > 0) {
-      console.log("[InitReactionLog] Existing reaction found for session. Reaction ID:", existing[0].id);
-      res.status(200).json({ reactionId: existing[0].id }); // Return existing reaction if found for this session
-      return;
-    }
-
-    // 7. Proceed with Reaction Creation (if all checks pass and no existing session reaction)
-    console.log("[InitReactionLog] No existing reaction for session. Creating new reaction with values:", { messageId, sessionid, name });
-
-    let insertQuery = `
-      INSERT INTO reactions (messageid, sessionid, createdat, updatedat${name ? ', name' : ''})
-      VALUES ($1, $2, NOW(), NOW()${name ? ', $3' : ''}) RETURNING id`;
-    
-    const queryParams = [messageId, sessionid];
-    if (name) {
-      queryParams.push(name);
-    }
-
-    // Declare inserted variable to ensure it's in scope
-    let inserted: any[] = [];
-    const queryResult = await query(insertQuery, queryParams);
-    if (queryResult && queryResult.rows) {
-      inserted = queryResult.rows;
-    }
-
-    if (inserted && inserted.length > 0 && inserted[0].id) {
-      const newReactionId = inserted[0].id;
-      console.log("[InitReactionLog] New reaction inserted with ID:", newReactionId);
-
-      // 8. Increment Sender's `reactions_received_this_month`
-      try {
-        const newReceivedCount = (messageSender.reactions_received_this_month ?? 0) + 1;
-        await query(
-          "UPDATE users SET reactions_received_this_month = (COALESCE(reactions_received_this_month, 0) + 1) WHERE id = $1",
-          [messageSender.id]
+      const now = new Date();
+      const lastReset = new Date(sender.last_usage_reset_date);
+      const reset = !sender.last_usage_reset_date || isNaN(lastReset.getTime()) ||
+        lastReset < new Date(now.getFullYear(), now.getMonth(), 1);
+      const received = reset ? 0 : Number(sender.reactions_received_this_month ?? 0);
+      const limitReached = {
+        status: 403,
+        body: { error: 'This user can no longer receive reaction at this time (limit reached).' }
+      };
+      const monthlyLimit = sender.max_reactions_per_month;
+      if (monthlyLimit != null && monthlyLimit >= 0 && received >= monthlyLimit) {
+        return limitReached;
+      }
+      const messageLimit = message.max_reactions_allowed;
+      if (messageLimit != null && messageLimit >= 0) {
+        const { rows: [total] } = await client.query(
+          'SELECT COUNT(*) FROM reactions WHERE messageid = $1', [messageId]
         );
-        messageSender.reactions_received_this_month = newReceivedCount; // Update in-memory
-        console.log(`[InitReactionLog] Successfully incremented reactions_received_this_month for sender ${messageSender.id}. New count: ${newReceivedCount}`);
-      } catch (incrementError) {
-        console.error(`[InitReactionLog] Error incrementing sender's reactions_received_this_month for user ${messageSender.id}:`, incrementError);
-        // Log and continue; reaction is initialized, but sender's count might be off.
+        if (Number(total.count) >= messageLimit) return limitReached;
       }
 
-      res.status(201).json({ reactionId: newReactionId });
-    } else {
-      // Should not happen if insert query is correct and DB is responsive
-      console.error("[InitReactionLog] Failed to insert new reaction or get its ID back for messageId:", messageId);
-      res.status(500).json({ error: 'Failed to create new reaction.' });
-    }
-    return;
+      const { rows: [reaction] } = await client.query(
+        `INSERT INTO reactions (messageid, sessionid, createdat, updatedat${name ? ', name' : ''})
+         VALUES ($1, $2, NOW(), NOW()${name ? ', $3' : ''}) RETURNING id`,
+        name ? [messageId, sessionid, name] : [messageId, sessionid]
+      );
+      if (!reaction?.id) throw new Error('Reaction insert returned no ID');
 
-  } catch (error: any) {
-    console.error('❌ Error initializing reaction (outer catch):', {
-      message: error.message,
-      stack: error.stack,
+      const usage = await client.query(
+        `UPDATE users SET
+           reactions_received_this_month = CASE WHEN $2 THEN 1 ELSE COALESCE(reactions_received_this_month, 0) + 1 END,
+           current_messages_this_month = CASE WHEN $2 THEN 0 ELSE current_messages_this_month END,
+           last_usage_reset_date = CASE WHEN $2 THEN NOW() ELSE last_usage_reset_date END
+         WHERE id = $1`,
+        [sender.id, reset]
+      );
+      if (usage.rowCount !== 1) throw new Error('Sender quota update failed');
+
+      if (link?.onetime) {
+        const used = await client.query(
+          `UPDATE message_links SET viewed = true, updated_at = NOW()
+           WHERE link_id = $1 AND message_id = $2 AND viewed IS NOT TRUE`,
+          [linkId, messageId]
+        );
+        if (used.rowCount !== 1) throw new Error('One-time link update failed');
+      }
+      return { status: 201, body: { reactionId: reaction.id } };
     });
 
+    res.status(result.status).json(result.body);
+  } catch (error) {
+    console.error('Error initializing reaction:', error);
     res.status(500).json({ error: 'Failed to initialize reaction' });
-    return;
   }
 };
 
