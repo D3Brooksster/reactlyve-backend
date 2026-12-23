@@ -5,11 +5,17 @@
 
 
 node_modules
-.env.development.local
-.env.test.local
-.env.production.local
 .DS_Store
-temp_auto_push.bat
-temp_interactive_push.bat
-config.bat
-branch_structure.json
+
+# Local settings and credentials
+.env
+.env.*
+!.env.example
+!.env.sample
+!.env.template
+*.key
+*.pem
+*.p12
+*.pfx
+*.jks
+*.tsbuildinfo
