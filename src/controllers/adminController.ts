@@ -1,8 +1,9 @@
 import { Request, Response } from 'express';
 import { query } from '../config/database.config';
 import { AppUser } from '../entity/User'; // Changed User to AppUser
-import { deleteFromCloudinary, extractPublicIdAndResourceType } from '../utils/cloudinaryUtils';
+import { extractPublicIdAndResourceType } from '../utils/cloudinaryUtils';
 
+import { deleteAccount } from '../utils/deleteAccount';
 import { log } from "../utils/logger";
 // AuthenticatedRequest interface removed, relying on global Express.Request augmentation
 
@@ -91,7 +92,7 @@ export const updateUserRole = async (req: Request, res: Response): Promise<void>
 export const removeUser = async (req: Request, res: Response): Promise<void> => {
   const { userId } = req.params; // User ID to delete
 
-  if (!userId) {
+  if (typeof userId !== 'string' || !userId) {
     res.status(400).json({ error: 'User ID parameter is missing.' });
     return;
   }
@@ -106,109 +107,16 @@ export const removeUser = async (req: Request, res: Response): Promise<void> => 
   }
 
   try {
-    await query('BEGIN', []);
-
-    // 1. Fetch all messages by the target user to get their IDs and imageURLs for Cloudinary deletion
-    const { rows: messages } = await query('SELECT id, imageurl FROM messages WHERE senderid = $1', [userId]);
-
-    for (const message of messages) {
-      const messageId = message.id;
-      const messageImageUrl = message.imageurl; // Assuming 'imageUrl' is the correct casing from DB
-
-      // 2. Fetch reactions for each message to get their IDs and videoURLs for Cloudinary deletion
-      const { rows: reactions } = await query('SELECT id, videourl FROM reactions WHERE messageid = $1', [messageId]);
-      const reactionIds = reactions.map(r => r.id);
-      const reactionVideoUrls = reactions.map(r => r.videourl).filter(url => url); // Assuming 'videoUrl' and filter nulls
-
-      let replyMedia: { mediaurl: string }[] = [];
-      if (reactionIds.length) {
-        const replyRes = await query(
-          'SELECT mediaurl FROM replies WHERE reactionid = ANY($1::uuid[]) AND mediaurl IS NOT NULL',
-          [reactionIds]
-        );
-        replyMedia = replyRes.rows;
-      }
-
-      // 3. Delete replies associated with these reactions (if any reactionIds)
-      if (reactionIds.length > 0) {
-        await query('DELETE FROM replies WHERE reactionid = ANY($1::uuid[])', [reactionIds]);
-      }
-
-      // 4. Delete reactions associated with the message
-      await query('DELETE FROM reactions WHERE messageid = $1', [messageId]);
-      
-      // 5. Delete the message itself
-      await query('DELETE FROM messages WHERE id = $1', [messageId]);
-
-      // 6. Cloudinary Deletion
-      if (messageImageUrl) {
-        try {
-          await deleteFromCloudinary(messageImageUrl);
-        } catch (cloudinaryError) {
-          console.error(`Admin: Failed to delete message image ${messageImageUrl} from Cloudinary:`, cloudinaryError);
-          // Do not re-throw, allow the process to continue
-        }
-      }
-
-      for (const videoUrl of reactionVideoUrls) {
-        if (videoUrl) {
-          try {
-            await deleteFromCloudinary(videoUrl);
-          } catch (cloudinaryError) {
-            console.error(`Admin: Failed to delete reaction video ${videoUrl} from Cloudinary:`, cloudinaryError);
-            // Do not re-throw, allow the process to continue
-          }
-        }
-      }
-
-      for (const rm of replyMedia) {
-        if (rm.mediaurl) {
-          try {
-            await deleteFromCloudinary(rm.mediaurl);
-          } catch (cloudinaryError) {
-            console.error(`Admin: Failed to delete reply media ${rm.mediaurl} from Cloudinary:`, cloudinaryError);
-          }
-        }
-      }
-    }
-
-    // 7. Delete the user record from the users table
-    const deleteUserResult = await query('DELETE FROM users WHERE id = $1', [userId]);
-    if (deleteUserResult.rowCount === 0) {
-      // It's possible the user had no messages/reactions but still exists
-      // Or the user was already deleted in a concurrent request.
-      // If rowCount is 0 here, it means the user ID was not found.
-      await query('ROLLBACK', []);
-      res.status(404).json({ error: 'User not found, or already deleted.' });
+    if (!await deleteAccount(userId)) {
+      res.status(404).json({ error: 'User not found or already deleted.' });
       return;
     }
-    
-    await query('COMMIT', []);
-    res.status(200).json({ message: `User ${userId} and all their associated data have been deleted successfully.` });
-    return;
+    res.status(200).json({ message: `User ${userId} deleted. Media cleanup has been queued.` });
   } catch (error) {
-    await query('ROLLBACK', []);
-    console.error('Error deleting user %s:', userId, error);
-    // Check for specific error types if needed, e.g., foreign key violation if something was missed
+    console.error('Error deleting user:', error);
     res.status(500).json({ error: 'Failed to delete user and their associated data due to an internal error.' });
-    return;
   }
 };
-
-// Conceptual helper function (not used directly as Cloudinary SDK is not integrated here)
-// const extractPublicIdFromUrl = (url: string): string | null => {
-//   try {
-//     const parts = url.split('/');
-//     const publicIdWithExtension = parts.pop();
-//     if (publicIdWithExtension) {
-//       return publicIdWithExtension.split('.')[0];
-//     }
-//     return null;
-//   } catch (e) {
-//     console.error('Error extracting public_id:', e);
-//     return null;
-//   }
-// };
 
 export const setUserLimits = async (req: Request, res: Response): Promise<void> => {
   const { userId } = req.params;

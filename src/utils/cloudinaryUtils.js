@@ -240,7 +240,8 @@ exports.uploadVideoToCloudinary = (buffer, fileSize, folder = 'reactions', optio
           }
         }
 
-        const videoSecureUrl = result?.secure_url || '';
+        if (!result?.secure_url) return reject(new Error('Missing Cloudinary video URL'));
+        const videoSecureUrl = result.secure_url;
         let duration = 0;
         if (result && typeof result.duration === 'number') {
           duration = Math.round(result.duration);
@@ -332,6 +333,7 @@ exports.uploadToCloudinarymedia = async (buffer, resourceType, options = {}) => 
       );
     });
 
+    if (!result?.secure_url) throw new Error('Missing Cloudinary media URL');
     return { secure_url: result.secure_url, moderation: result.moderation };
   } catch (error) {
     console.error('Cloudinary upload error:', error);

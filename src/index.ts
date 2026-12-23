@@ -2,8 +2,8 @@ import "dotenv/config";
 import express, { NextFunction, Request, Response } from "express";
 import cors from "cors";
 import cookieParser from "cookie-parser";
-import { Pool } from 'pg';
-import { dbConfig } from './config/database.config';
+import { startMediaCleanup } from './jobs/mediaCleanup';
+import pool from './config/database.config';
 import passport from './config/passport';
 import authRoutes from './routes/authRoutes';
 import messageRoutes from './routes/messageRoutes';
@@ -51,9 +51,6 @@ app.use((req, res, next) => {
   next();
 });
 
-// Create a connection pool
-const pool = new Pool(dbConfig);
-
 // Test the connection
 pool.query('SELECT NOW()', (err, res) => {
   if (err) {
@@ -82,6 +79,8 @@ const server = app.listen(PORT, async () => {
   if (process.env.NODE_ENV === 'development') {
     log('Cloudinary notification URL (if any):', process.env.CLOUDINARY_NOTIFICATION_URL || 'using account webhook');
   }
+
+  startMediaCleanup();
 
   // Schedule the inactive account cleanup job
   cron.schedule('0 0 * * *', async () => {

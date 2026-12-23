@@ -2,6 +2,8 @@ import cron from 'node-cron';
 // Import the function that is supposed to be scheduled
 import { deleteInactiveAccounts } from './jobs/accountCleanupJob';
 
+jest.mock('./jobs/mediaCleanup', () => ({ startMediaCleanup: jest.fn() }));
+
 // Mock node-cron
 jest.mock('node-cron', () => ({
   __esModule: true,

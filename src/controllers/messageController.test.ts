@@ -1,9 +1,11 @@
 import { Request, Response } from 'express';
 import { recordReaction } from './messageController';
-import { query } from '../config/database.config';
+import pool, { query } from '../config/database.config';
 import { uploadVideoToCloudinary } from '../utils/cloudinaryUtils';
 
-jest.mock('../config/database.config');
+jest.mock('../config/database.config', () => ({
+  __esModule: true, default: { connect: jest.fn() }, query: jest.fn()
+}));
 jest.mock('../utils/cloudinaryUtils');
 
 const mockQuery = query as jest.Mock;
@@ -52,11 +54,14 @@ describe('recordReaction', () => {
     mockQuery.mockResolvedValueOnce({ rows: [{ actual_message_id: 'm1', senderid: 's1' }], rowCount: 1 });
     mockQuery.mockResolvedValueOnce({ rows: [{ moderate_videos: false }], rowCount: 1 });
     mockUploadVideo.mockResolvedValueOnce({ secure_url: 'http://v', thumbnail_url: 'http://t', duration: 5 });
-    mockQuery.mockResolvedValueOnce({ rows: [{ id: 'reaction-1' }], rowCount: 1 });
-    mockQuery.mockResolvedValueOnce({ rowCount: 1 });
+    const tx = jest.fn(async (sql: string) => sql.includes('INSERT INTO reactions')
+      ? { rows: [{ id: 'reaction-1' }], rowCount: 1 }
+      : { rows: [], rowCount: 1 });
+    (pool.connect as jest.Mock).mockResolvedValue({ query: tx, release: jest.fn() });
 
     await recordReaction(mockReq as Request, mockRes as Response);
 
+    expect(tx).toHaveBeenLastCalledWith('COMMIT');
     expect(status).toHaveBeenCalledWith(201);
     expect(json).toHaveBeenCalledWith({
       success: true,
