@@ -65,6 +65,8 @@ const generateShareableLink = (): { link: string; id: string } => {
 const visibleShareableLink = (url: string | null) =>
   url?.startsWith('revoked:') ? null : url;
 
+const legacyShareableUrl = (linkId: string) => `${process.env.FRONTEND_URL}/m/${linkId}`;
+
 const sanitizeTitle = (title: string): string =>
   title
     .replace(/\s+/g, '_')
@@ -708,14 +710,8 @@ export const getMessageLinks = async (req: Request, res: Response): Promise<void
   });
 };
 
-export const deleteMessageLink = async (req: Request, res: Response): Promise<void> => {
-  const { linkId } = req.params;
-  if (!req.user) {
-    res.status(401).json({ error: 'Authentication required' });
-    return;
-  }
-  const user = req.user as AppUser;
-  const result = await inTransaction(async client => {
+async function revokeMessageLink(linkId: string, senderId: string) {
+  return inTransaction(async client => {
     // Lock the parent first, as in initReaction, then recheck the link on delete.
     const { rows } = await client.query(
       `SELECT m.id, m.senderid FROM messages m
@@ -723,8 +719,17 @@ export const deleteMessageLink = async (req: Request, res: Response): Promise<vo
        WHERE ml.link_id = $1 FOR UPDATE OF m`,
       [linkId]
     );
-    if (!rows.length) return 404;
-    if (rows[0].senderid !== user.id) return 403;
+    if (!rows.length) {
+      // Earlier deletions removed only the link row. Allow the owner to revoke
+      // the exact URL still accepted by the two legacy read paths.
+      const revoked = await client.query(
+        `UPDATE messages SET shareablelink = 'revoked:' || id::text, updatedat = NOW()
+         WHERE senderid = $1 AND shareablelink = $2`,
+        [senderId, legacyShareableUrl(linkId)]
+      );
+      return revoked.rowCount ? 200 : 404;
+    }
+    if (rows[0].senderid !== senderId) return 403;
 
     const removed = await client.query(
       'DELETE FROM message_links WHERE link_id = $1 AND message_id = $2',
@@ -741,11 +746,25 @@ export const deleteMessageLink = async (req: Request, res: Response): Promise<vo
     );
     return 200;
   });
-  if (result !== 200) {
-    res.status(result).json({ error: result === 403 ? 'Forbidden' : 'Link not found' });
+}
+
+export const deleteMessageLink = async (req: Request, res: Response): Promise<void> => {
+  const { linkId } = req.params;
+  if (!req.user) {
+    res.status(401).json({ error: 'Authentication required' });
     return;
   }
-  res.status(200).json({ success: true });
+  try {
+    const result = await revokeMessageLink(linkId, (req.user as AppUser).id);
+    if (result !== 200) {
+      res.status(result).json({ error: result === 403 ? 'Forbidden' : 'Link not found' });
+      return;
+    }
+    res.status(200).json({ success: true });
+  } catch (error) {
+    console.error('Error deleting message link:', error);
+    res.status(500).json({ error: 'Failed to delete message link' });
+  }
 };
 
 export const deleteAllReactionsForMessage = async (req: Request, res: Response): Promise<void> => {
@@ -922,7 +941,7 @@ export const getMessageByShareableLink = async (req: Request, res: Response): Pr
 
     let message = rows[0];
     if (!message) {
-      const shareableLink = `${process.env.FRONTEND_URL}/m/${linkId}`;
+      const shareableLink = legacyShareableUrl(linkId);
       const legacy = await query('SELECT * FROM messages WHERE shareablelink = $1', [shareableLink]);
       if (!legacy.rows.length) {
         res.status(404).json({ error: 'Message not found' });
@@ -986,7 +1005,7 @@ export const verifyMessagePasscode = async (req: Request, res: Response): Promis
 
     let message = rows[0];
     if (!message) {
-      const shareableLink = `${process.env.FRONTEND_URL}/m/${id}`;
+      const shareableLink = legacyShareableUrl(id);
       const legacy = await query('SELECT * FROM messages WHERE shareablelink = $1', [shareableLink]);
       if (!legacy.rows.length) {
         res.status(404).json({ error: 'Message not found' });
