@@ -54,10 +54,8 @@ async function markMessageReplied(client: PoolClient, messageId: string) {
   if (parent.rowCount !== 1) throw new WriteRejected(404, 'Message not found');
 }
 
-const generateShareableLink = (): { link: string; id: string } => {
-  const baseUrl = process.env.FRONTEND_URL || '';
-  const uniqueId = crypto.randomBytes(8).toString('hex');
-  return { link: `${baseUrl}/m/${uniqueId}`, id: uniqueId };
+const generateShareableLink = (id = crypto.randomBytes(8).toString('hex')) => {
+  return { link: `${process.env.FRONTEND_URL || ''}/m/${id}`, id };
 };
 
 // Older messages have only a URL. Keep their lookup working, but don't
@@ -652,6 +650,15 @@ export const createMessageLink = async (req: Request, res: Response): Promise<vo
     return;
   }
 
+  const { idempotencyKey } = req.body;
+  if (idempotencyKey !== undefined && (
+    typeof idempotencyKey !== 'string' ||
+    !/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(idempotencyKey)
+  )) {
+    res.status(400).json({ error: 'Invalid link request ID' });
+    return;
+  }
+
   const user = req.user as AppUser;
 
   const { rows: messageRows } = await query('SELECT * FROM messages WHERE id = $1', [id]);
@@ -665,15 +672,31 @@ export const createMessageLink = async (req: Request, res: Response): Promise<vo
     return;
   }
 
-  const { link, id: linkId } = generateShareableLink();
-
-  await query(
-    `INSERT INTO message_links (message_id, link_id, passcode, onetime)
-     VALUES ($1, $2, $3, $4)`,
-    [message.id, linkId, message.passcode, onetime]
+  // Use the row UUID for deduplication. The public token is always server-generated.
+  const requestId = idempotencyKey ?? crypto.randomUUID();
+  const generated = generateShareableLink();
+  const inserted = await query(
+    `INSERT INTO message_links (id, message_id, link_id, passcode, onetime)
+     VALUES ($1, $2, $3, $4, $5)
+     ON CONFLICT (id) DO NOTHING RETURNING link_id`,
+    [requestId, message.id, generated.id, message.passcode, onetime]
   );
+  if (inserted.rowCount) {
+    res.status(201).json({ ...generated, onetime });
+    return;
+  }
 
-  res.status(201).json({ id: linkId, link, onetime });
+  // A separate statement sees the winning transaction after a concurrent insert.
+  // Never reset viewed or change a passcode when replaying an existing request.
+  const existing = await query(
+    'SELECT link_id FROM message_links WHERE id = $1 AND message_id = $2 AND onetime = $3',
+    [requestId, message.id, onetime]
+  );
+  if (!existing.rows.length) {
+    res.status(409).json({ error: 'Link request conflict' });
+    return;
+  }
+  res.status(200).json({ ...generateShareableLink(existing.rows[0].link_id), onetime });
 };
 
 export const getMessageLinks = async (req: Request, res: Response): Promise<void> => {

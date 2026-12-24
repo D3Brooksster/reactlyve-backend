@@ -1,7 +1,7 @@
 import type { Request, Response } from 'express';
 import pool, { query } from '../config/database.config';
 import { deleteFromCloudinary, uploadVideoToCloudinary } from '../utils/cloudinaryUtils';
-import { recordTextReply, sendMessage, uploadReactionVideo } from './messageController';
+import { createMessageLink, recordTextReply, sendMessage, uploadReactionVideo } from './messageController';
 
 jest.mock('../config/database.config', () => ({
   __esModule: true, default: { connect: jest.fn(), query: jest.fn() }, query: jest.fn()
@@ -106,6 +106,73 @@ describe('message sends', () => {
     const res = await send();
     expect(res.status).toHaveBeenCalledWith(500);
     expect(remove).not.toHaveBeenCalled();
+  });
+});
+
+describe('idempotent one-time links', () => {
+  const key = 'bb38e775-6790-4d0c-89ca-7344f35419a2';
+  async function create(idempotencyKey?: unknown) {
+    const req = request();
+    req.body.idempotencyKey = idempotencyKey;
+    const res = response();
+    await createMessageLink(req, res);
+    return res;
+  }
+
+  it('returns the winning URL when a delayed insert loses to a retry', async () => {
+    const stored = new Map<string, string>();
+    let release!: () => void;
+    const delayed = new Promise<void>(resolve => { release = resolve; });
+    let first = true;
+    read.mockImplementation(async (sql: string, args: string[]) => {
+      if (sql.includes('FROM messages')) return rows({ id: 'm', senderid: 'u' });
+      if (sql.includes('INSERT INTO message_links')) {
+        expect(sql).toContain('ON CONFLICT (id) DO NOTHING');
+        expect(args[0]).toBe(key);
+        if (first) {
+          first = false;
+          await delayed;
+        }
+        if (stored.has(args[0])) return rows();
+        stored.set(args[0], args[2]);
+        return rows({ link_id: args[2] });
+      }
+      return rows({ link_id: stored.get(args[0]) });
+    });
+    const original = create(key);
+    const retry = await create(key);
+    release();
+    const late = await original;
+    expect(stored.size).toBe(1);
+    expect(retry.status).toHaveBeenCalledWith(201);
+    expect(late.status).toHaveBeenCalledWith(200);
+    expect(late.json).toHaveBeenCalledWith((retry.json as jest.Mock).mock.calls[0][0]);
+  });
+
+  it('never returns a conflicting key from another message or link type', async () => {
+    read.mockResolvedValueOnce(rows({ id: 'm', senderid: 'u' }))
+      .mockResolvedValueOnce(rows()).mockResolvedValueOnce(rows());
+    const res = await create(key);
+    expect(read).toHaveBeenLastCalledWith(
+      expect.stringContaining('WHERE id = $1 AND message_id = $2 AND onetime = $3'), [key, 'm', true]
+    );
+    expect(res.status).toHaveBeenCalledWith(409);
+  });
+
+  it('rejects malformed keys before writing', async () => {
+    const res = await create([key]);
+    expect(res.status).toHaveBeenCalledWith(400);
+    expect(read).not.toHaveBeenCalled();
+  });
+
+  it('still creates independent links for clients without keys', async () => {
+    read.mockImplementation(async (sql: string, args: string[]) => sql.includes('FROM messages')
+      ? rows({ id: 'm', senderid: 'u' }) : rows({ link_id: args[2] }));
+    const first = await create();
+    const second = await create();
+    expect(first.status).toHaveBeenCalledWith(201);
+    expect(second.status).toHaveBeenCalledWith(201);
+    expect(read.mock.calls[1][1][0]).not.toBe(read.mock.calls[3][1][0]);
   });
 });
 
