@@ -754,6 +754,10 @@ export const deleteMessageLink = async (req: Request, res: Response): Promise<vo
     res.status(401).json({ error: 'Authentication required' });
     return;
   }
+  if (typeof linkId !== 'string' || !linkId) {
+    res.status(400).json({ error: 'Invalid link ID' });
+    return;
+  }
   try {
     const result = await revokeMessageLink(linkId, (req.user as AppUser).id);
     if (result !== 200) {
@@ -931,6 +935,10 @@ export const deleteReactionById = async (req: Request, res: Response): Promise<v
 export const getMessageByShareableLink = async (req: Request, res: Response): Promise<void> => {
   try {
     const { linkId } = req.params;
+    if (typeof linkId !== 'string' || !linkId) {
+      res.status(400).json({ error: 'Invalid link ID' });
+      return;
+    }
     const { rows } = await query(
       `SELECT m.*, ml.onetime, ml.viewed, ml.passcode
        FROM message_links ml
@@ -993,6 +1001,10 @@ export const getMessageByShareableLink = async (req: Request, res: Response): Pr
 export const verifyMessagePasscode = async (req: Request, res: Response): Promise<void> => {
   try {
     const { id } = req.params;
+    if (typeof id !== 'string' || !id) {
+      res.status(400).json({ error: 'Invalid link ID' });
+      return;
+    }
     const { passcode } = req.body;
 
     const { rows } = await query(

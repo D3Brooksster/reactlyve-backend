@@ -36,6 +36,17 @@ describe('share link removal', () => {
     user: { id: userId }, params: { linkId: 'primary', id: 'primary' }, body: { passcode: 'pin' }
   } as unknown as Request);
 
+  it('rejects non-scalar link IDs before reading or revoking a URL', async () => {
+    const req = { ...request(), params: { linkId: ['primary'], id: ['primary'] } } as unknown as Request;
+    for (const handler of [deleteMessageLink, getMessageByShareableLink, verifyMessagePasscode]) {
+      const res = response();
+      await handler(req, res);
+      expect(res.status).toHaveBeenCalledWith(400);
+    }
+    expect(read).not.toHaveBeenCalled();
+    expect(pool.connect).not.toHaveBeenCalled();
+  });
+
   it('invalidates the original URL for viewing and verification without revoking a second link', async () => {
     const message = { id: 'm', senderid: 'u', passcode: 'pin', createdat: new Date() };
     const links = new Set(['primary', 'secondary']);
