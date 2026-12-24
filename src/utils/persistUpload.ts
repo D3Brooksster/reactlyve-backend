@@ -1,9 +1,10 @@
+import { setTimeout as delay } from 'node:timers/promises';
 import type { PoolClient } from 'pg';
 import { inTransaction } from './transaction';
 import { discardUpload } from '../jobs/mediaCleanup';
 
-// Keep the network upload outside the transaction. If COMMIT loses its
-// acknowledgement, verify the exact write on a fresh connection before cleanup.
+// Keep the network upload outside the transaction. Only discard it if
+// the write failed before COMMIT could be sent.
 export async function persistUpload<T>(
   url: string | null,
   write: (client: PoolClient) => Promise<T>,
@@ -18,8 +19,12 @@ export async function persistUpload<T>(
     });
   } catch (error) {
     if (completed) {
-      // If verification itself fails we cannot safely delete the asset.
+      // A fresh connection can race a still-running COMMIT. Give it one
+      // more chance to confirm success. An empty read never proves rollback.
       if (await wasSaved(completed.value)) return completed.value;
+      await delay(100);
+      if (await wasSaved(completed.value)) return completed.value;
+      throw error;
     }
     if (url) await discardUpload(url);
     throw error;

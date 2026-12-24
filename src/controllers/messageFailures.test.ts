@@ -129,33 +129,40 @@ describe('share link removal', () => {
 });
 
 describe('one-time reaction initialization', () => {
-  const request = (sessionid = 's') => ({
-    params: { messageId: 'm' }, body: { sessionid, linkId: 'link' }
+  const request = (sessionid = 's', linkId: string | null = 'link') => ({
+    params: { messageId: 'm' }, body: { sessionid, linkId }
   } as unknown as Request);
 
   function setup({ monthly = 1, perMessage = 1, fail = '', missLinkUpdate = false } = {}) {
-    let used = false;
-    let session: string | undefined;
+    const redemptions = new Map<string, string | null>();
+    const reactions = new Map<string, string>();
     tx.mockImplementation(async (sql: string, args: string[]) => {
       if (fail && sql.includes(fail)) throw new Error('write failed');
       if (sql.includes('FROM messages')) return rows({ senderid: 'u', max_reactions_allowed: perMessage });
-      if (sql.includes('FROM message_links')) return rows({ onetime: true, viewed: used });
-      if (sql.includes('SELECT id FROM reactions')) return session === args[1] ? rows({ id: 'r' }) : rows();
+      if (sql.includes('FROM message_links')) return rows({
+        onetime: true, viewed: redemptions.has(args[0]), redeemed_reaction_id: redemptions.get(args[0])
+      });
+      if (sql.includes('SELECT id FROM reactions')) {
+        const id = reactions.get(args[1]);
+        return id ? rows({ id }) : rows();
+      }
       if (sql.includes('FROM users')) return rows({
         id: 'u', last_usage_reset_date: new Date(), max_reactions_per_month: monthly,
-        reactions_received_this_month: session ? 1 : 0
+        reactions_received_this_month: reactions.size
       });
-      if (sql.includes('COUNT(*)')) return rows({ count: session ? '1' : '0' });
+      if (sql.includes('COUNT(*)')) return rows({ count: String(reactions.size) });
       if (sql.includes('INSERT INTO reactions')) {
-        session = args[1];
-        return rows({ id: 'r' });
+        const id = 'reaction-' + args[1];
+        reactions.set(args[1], id);
+        return rows({ id });
       }
       if (sql.includes('UPDATE message_links')) {
         if (missLinkUpdate) return rows();
-        used = true;
+        redemptions.set(args[0], args[2] ?? null);
       }
       return written;
     });
+    return redemptions;
   }
 
   it('rejects a missing session before taking a connection', async () => {
@@ -190,7 +197,7 @@ describe('one-time reaction initialization', () => {
     const res = response();
     await initReaction(request(), res);
     expect(tx).toHaveBeenCalledWith(expect.stringContaining('INSERT INTO reactions'), ['m', 's']);
-    expect(tx).toHaveBeenCalledWith(expect.stringContaining('UPDATE users'), ['u', false]);
+    expect(tx).toHaveBeenCalledWith(expect.stringContaining('UPDATE users'), ['u', false, expect.any(Date)]);
     expect(tx).toHaveBeenLastCalledWith('ROLLBACK');
     expect(tx).not.toHaveBeenCalledWith('COMMIT');
     expect(res.status).toHaveBeenCalledWith(500);
@@ -201,11 +208,11 @@ describe('one-time reaction initialization', () => {
     const res = response();
     await initReaction(request(), res);
     expect(res.status).toHaveBeenLastCalledWith(201);
-    expect(res.json).toHaveBeenLastCalledWith({ reactionId: 'r' });
+    expect(res.json).toHaveBeenLastCalledWith({ reactionId: 'reaction-s' });
     expect(tx).toHaveBeenLastCalledWith('COMMIT');
     await initReaction(request(), res);
     expect(res.status).toHaveBeenLastCalledWith(200);
-    expect(res.json).toHaveBeenLastCalledWith({ reactionId: 'r' });
+    expect(res.json).toHaveBeenLastCalledWith({ reactionId: 'reaction-s' });
     await initReaction(request('other'), res);
     expect(res.status).toHaveBeenLastCalledWith(403);
     expect(res.json).toHaveBeenLastCalledWith({ error: 'Link expired' });
@@ -213,6 +220,76 @@ describe('one-time reaction initialization', () => {
       expect(tx.mock.calls.filter(([sql]) => sql.includes(statement))).toHaveLength(1);
     }
     expect(read).not.toHaveBeenCalled();
+  });
+
+  it('rejects non-string link IDs before looking up a reaction', async () => {
+    const req = request();
+    req.body.linkId = ['link'];
+    const res = response();
+    await initReaction(req, res);
+    expect(res.status).toHaveBeenCalledWith(400);
+    expect(pool.connect).not.toHaveBeenCalled();
+  });
+
+  it('only retries the one-time link consumed by that reaction, even when both quotas are full', async () => {
+    const redemptions = setup({ monthly: 2, perMessage: 2 });
+    const res = response();
+    await initReaction(request('a', 'x'), res);
+    expect(res.status).toHaveBeenLastCalledWith(201);
+    await initReaction(request('b', 'y'), res);
+    expect(res.status).toHaveBeenLastCalledWith(201);
+    tx.mockClear();
+    await initReaction(request('b', 'y'), res);
+    expect(res.status).toHaveBeenLastCalledWith(200);
+    expect(res.json).toHaveBeenLastCalledWith({ reactionId: 'reaction-b' });
+    await initReaction(request('a', 'y'), res);
+    expect(res.status).toHaveBeenLastCalledWith(403);
+    expect(res.json).toHaveBeenLastCalledWith({ error: 'Link expired' });
+    redemptions.set('legacy', null);
+    await initReaction(request('b', 'legacy'), res);
+    expect(res.status).toHaveBeenLastCalledWith(403);
+    await initReaction(request('a', null), res);
+    expect(res.status).toHaveBeenLastCalledWith(200);
+    expect(res.json).toHaveBeenLastCalledWith({ reactionId: 'reaction-a' });
+    expect(tx.mock.calls.some(([sql]) => /INSERT INTO|UPDATE (users|message_links)/.test(sql))).toBe(false);
+  });
+
+  it('counts the first reaction after a month-end sender lock wait exactly once', async () => {
+    const before = new Date(2026, 11, 31, 23, 59, 59);
+    const after = new Date(2027, 0, 1, 0, 0, 1);
+    jest.useFakeTimers({ now: before });
+    try {
+      let resetDate = before;
+      let received = 1;
+      let transactionStart = before;
+      tx.mockImplementation(async (sql: string, args: unknown[]) => {
+        if (sql === 'BEGIN') transactionStart = new Date();
+        if (sql.includes('FROM messages')) return rows({ senderid: 'u', max_reactions_allowed: null });
+        if (sql.includes('FROM reactions')) return rows();
+        if (sql.includes('FROM users')) {
+          jest.setSystemTime(after);
+          return rows({
+            id: 'u', last_usage_reset_date: resetDate, max_reactions_per_month: 1,
+            reactions_received_this_month: received
+          });
+        }
+        if (sql.includes('INSERT INTO reactions')) return rows({ id: 'r' });
+        if (sql.includes('UPDATE users')) {
+          received = args[1] ? 1 : received + 1;
+          if (args[1]) resetDate = sql.includes('THEN NOW()') ? transactionStart : args[2] as Date;
+        }
+        return written;
+      });
+      const res = response();
+      await initReaction(request('a', null), res);
+      expect(res.status).toHaveBeenLastCalledWith(201);
+      await initReaction(request('b', null), res);
+      expect(res.status).toHaveBeenLastCalledWith(403);
+      expect(resetDate).toEqual(after);
+      expect(tx.mock.calls.filter(([sql]) => sql.includes('INSERT INTO reactions'))).toHaveLength(1);
+    } finally {
+      jest.useRealTimers();
+    }
   });
 });
 
@@ -274,5 +351,20 @@ describe('media reply persistence', () => {
     expect(res.status).toHaveBeenCalledWith(200);
     expect(read).toHaveBeenLastCalledWith(expect.stringContaining('FROM replies'), ['r', 'video']);
     expect(remove).not.toHaveBeenCalled();
+  });
+
+  it.each([true, false])('preserves media after a lost commit and failed rollback (later visible: %s)', async visible => {
+    tx.mockImplementation(async (sql: string) => {
+      if (sql === 'COMMIT' || sql === 'ROLLBACK') throw new Error('connection lost');
+      return written;
+    });
+    read.mockResolvedValueOnce(rows()).mockResolvedValueOnce(visible ? rows({}) : rows());
+    const res = response();
+    await recordMediaReply(request(500), res);
+    expect(tx).toHaveBeenLastCalledWith('ROLLBACK');
+    expect(release).toHaveBeenCalledWith(true);
+    expect(remove).not.toHaveBeenCalled();
+    expect(pool.query).not.toHaveBeenCalled();
+    expect(res.status).toHaveBeenCalledWith(visible ? 200 : 500);
   });
 });

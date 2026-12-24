@@ -87,7 +87,10 @@ describe('message sends', () => {
     setup('', { ...sender, current_messages_this_month: 1, last_usage_reset_date: new Date(0) });
     const res = await send();
     expect(res.status).toHaveBeenCalledWith(201);
-    expect(tx).toHaveBeenCalledWith(expect.stringContaining('reactions_received_this_month'), ['u', 1, true]);
+    expect(tx).toHaveBeenCalledWith(expect.stringContaining('reactions_received_this_month'),
+      ['u', 1, true, expect.any(Date)]);
+    expect(tx).toHaveBeenCalledWith(expect.stringContaining('last_usage_reset_date = CASE WHEN $3 THEN $4'),
+      expect.any(Array));
     expect(tx).toHaveBeenLastCalledWith('COMMIT');
     expect(remove).not.toHaveBeenCalled();
   });

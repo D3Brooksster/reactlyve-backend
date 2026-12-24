@@ -18,16 +18,12 @@ jest.mock('./jobs/accountCleanupJob', () => ({
 }));
 
 // Mock pg Pool to avoid real database connections during tests
+const mockPrepare = jest.fn().mockResolvedValue({ rows: [], rowCount: 0 });
+const mockEnd = jest.fn().mockResolvedValue(undefined);
 jest.mock('pg', () => ({
   Pool: jest.fn().mockImplementation(() => ({
-    query: jest.fn((...args: any[]) => {
-      const cb = args[args.length - 1];
-      if (typeof cb === 'function') {
-        cb(null, { rows: [{ now: new Date() }], rowCount: 1 });
-        return;
-      }
-      return Promise.resolve({ rows: [{ now: new Date() }], rowCount: 1 });
-    }),
+    query: mockPrepare,
+    end: mockEnd,
   })),
 }));
 
@@ -67,6 +63,24 @@ describe('Cron job scheduling in src/index.ts', () => {
     jest.clearAllMocks();
     // Reset NODE_ENV if it affects execution path; assuming 'development' or 'production'
     // process.env.NODE_ENV = 'development'; 
+  });
+
+  test('does not accept traffic if the link migration fails', async () => {
+    const previous = process.exitCode;
+    const log = jest.spyOn(console, 'error').mockImplementation(() => {});
+    mockPrepare.mockRejectedValueOnce(new Error('migration failed'));
+    try {
+      await jest.isolateModulesAsync(async () => {
+        await import('./index');
+      });
+      expect(mockPrepare).toHaveBeenCalledWith(expect.stringContaining('redeemed_reaction_id'));
+      expect(mockAppListen).not.toHaveBeenCalled();
+      expect(mockEnd).toHaveBeenCalledTimes(1);
+      expect(process.exitCode).toBe(1);
+    } finally {
+      process.exitCode = previous;
+      log.mockRestore();
+    }
   });
 
   test('should schedule deleteInactiveAccounts job correctly', async () => {

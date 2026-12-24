@@ -1,4 +1,6 @@
 import "dotenv/config";
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
 import express, { NextFunction, Request, Response } from "express";
 import cors from "cors";
 import cookieParser from "cookie-parser";
@@ -51,14 +53,6 @@ app.use((req, res, next) => {
   next();
 });
 
-// Test the connection
-pool.query('SELECT NOW()', (err, res) => {
-  if (err) {
-    console.error('Database connection error:', err.stack);
-  } else {
-    log('Connected to database:', res.rows[0]);
-  }
-});
 app.use('/api/auth', authRoutes);
 app.use('/api', messageRoutes); // Assuming this is for general messages, e.g. /api/messages
 app.use('/api/profile', userProfileRoutes);
@@ -73,7 +67,7 @@ app.get(
 );
 
 const PORT = parseInt(process.env.PORT || '3000', 10);
-const server = app.listen(PORT, async () => {
+function onListening() {
   log(`Server listening on port ${PORT} in ${process.env.NODE_ENV}`);
 
   if (process.env.NODE_ENV === 'development') {
@@ -95,5 +89,15 @@ const server = app.listen(PORT, async () => {
     timezone: "UTC" // Explicitly setting UTC, can be adjusted as needed
   });
   log('Inactive account cleanup job scheduled to run daily at midnight UTC.');
+}
+
+// The deployment must be able to record a redemption before it accepts traffic.
+const migration = join(__dirname, '../migrations/202612241200_link_redemption.sql');
+pool.query(readFileSync(migration, 'utf8')).then(() => {
+  const server = app.listen(PORT, onListening);
+  server.setTimeout(300000);
+}).catch(async error => {
+  console.error('Failed to prepare message link redemptions', error);
+  process.exitCode = 1;
+  await pool.end();
 });
-server.setTimeout(300000); // 300,000 milliseconds = 5 minutes

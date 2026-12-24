@@ -42,9 +42,8 @@ class WriteRejected extends Error {
   }
 }
 
-function needsUsageReset(lastReset: Date | string | null | undefined): boolean {
+function needsUsageReset(lastReset: Date | string | null | undefined, now = new Date()): boolean {
   if (!lastReset) return true;
-  const now = new Date();
   const last = new Date(lastReset);
   return isNaN(last.getTime()) || last < new Date(now.getFullYear(), now.getMonth(), 1);
 }
@@ -271,7 +270,9 @@ export const sendMessage = (req: Request, res: Response) => {
           [senderId]
         );
         if (!sender) throw new WriteRejected(404, 'Sender not found');
-        const reset = needsUsageReset(sender.last_usage_reset_date);
+        // PostgreSQL NOW() can predate a month change while waiting for this lock.
+        const checkedAt = new Date();
+        const reset = needsUsageReset(sender.last_usage_reset_date, checkedAt);
         const current = reset ? 0 : Number(sender.current_messages_this_month ?? 0);
         const limit = sender.max_messages_per_month;
         if (limit != null && limit >= 0 && current >= limit) {
@@ -296,9 +297,9 @@ export const sendMessage = (req: Request, res: Response) => {
         const usage = await client.query(
           `UPDATE users SET current_messages_this_month = $2,
              reactions_received_this_month = CASE WHEN $3 THEN 0 ELSE reactions_received_this_month END,
-             last_usage_reset_date = CASE WHEN $3 THEN NOW() ELSE last_usage_reset_date END
+             last_usage_reset_date = CASE WHEN $3 THEN $4 ELSE last_usage_reset_date END
            WHERE id = $1`,
-          [senderId, current + 1, reset]
+          [senderId, current + 1, reset, checkedAt]
         );
         if (usage.rowCount !== 1) throw new Error('Message quota update failed');
         return created;
@@ -1482,6 +1483,10 @@ export const initReaction = async (req: Request, res: Response): Promise<void> =
     res.status(400).json({ error: 'Missing session ID' });
     return;
   }
+  if (linkId != null && typeof linkId !== 'string') {
+    res.status(400).json({ error: 'Invalid link ID' });
+    return;
+  }
 
   try {
     const result = await inTransaction(async client => {
@@ -1495,7 +1500,8 @@ export const initReaction = async (req: Request, res: Response): Promise<void> =
       let link;
       if (linkId) {
         const linkResult = await client.query(
-          'SELECT onetime, viewed FROM message_links WHERE link_id = $1 AND message_id = $2 FOR UPDATE',
+          `SELECT onetime, viewed, redeemed_reaction_id FROM message_links
+           WHERE link_id = $1 AND message_id = $2 FOR UPDATE`,
           [linkId, messageId]
         );
         link = linkResult.rows[0];
@@ -1507,10 +1513,11 @@ export const initReaction = async (req: Request, res: Response): Promise<void> =
         'SELECT id FROM reactions WHERE messageid = $1 AND sessionid = $2',
         [messageId, sessionid]
       );
-      if (existing) return { status: 200, body: { reactionId: existing.id } };
-      if (link?.onetime && link.viewed) {
+      // A session may already have reacted through another link to this message.
+      if (link?.onetime && link.viewed && (!existing || link.redeemed_reaction_id !== existing.id)) {
         return { status: 403, body: { error: 'Link expired' } };
       }
+      if (existing) return { status: 200, body: { reactionId: existing.id } };
 
       // Lock the shared monthly quota across all of this sender's messages.
       const { rows: [sender] } = await client.query(
@@ -1520,7 +1527,8 @@ export const initReaction = async (req: Request, res: Response): Promise<void> =
       );
       if (!sender) throw new Error('Message sender not found');
 
-      const reset = needsUsageReset(sender.last_usage_reset_date);
+      const checkedAt = new Date();
+      const reset = needsUsageReset(sender.last_usage_reset_date, checkedAt);
       const received = reset ? 0 : Number(sender.reactions_received_this_month ?? 0);
       const limitReached = {
         status: 403,
@@ -1549,17 +1557,17 @@ export const initReaction = async (req: Request, res: Response): Promise<void> =
         `UPDATE users SET
            reactions_received_this_month = CASE WHEN $2 THEN 1 ELSE COALESCE(reactions_received_this_month, 0) + 1 END,
            current_messages_this_month = CASE WHEN $2 THEN 0 ELSE current_messages_this_month END,
-           last_usage_reset_date = CASE WHEN $2 THEN NOW() ELSE last_usage_reset_date END
+           last_usage_reset_date = CASE WHEN $2 THEN $3 ELSE last_usage_reset_date END
          WHERE id = $1`,
-        [sender.id, reset]
+        [sender.id, reset, checkedAt]
       );
       if (usage.rowCount !== 1) throw new Error('Sender quota update failed');
 
       if (link?.onetime) {
         const used = await client.query(
-          `UPDATE message_links SET viewed = true, updated_at = NOW()
+          `UPDATE message_links SET viewed = true, redeemed_reaction_id = $3, updated_at = NOW()
            WHERE link_id = $1 AND message_id = $2 AND viewed IS NOT TRUE`,
-          [linkId, messageId]
+          [linkId, messageId, reaction.id]
         );
         if (used.rowCount !== 1) throw new Error('One-time link update failed');
       }
