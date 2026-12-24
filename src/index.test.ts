@@ -2,6 +2,8 @@ import cron from 'node-cron';
 // Import the function that is supposed to be scheduled
 import { deleteInactiveAccounts } from './jobs/accountCleanupJob';
 
+// Startup and migration checks should never require live Google credentials.
+jest.mock('./config/passport', () => jest.requireActual('passport'));
 jest.mock('./jobs/mediaCleanup', () => ({ startMediaCleanup: jest.fn() }));
 
 // Mock node-cron
@@ -74,6 +76,8 @@ describe('Cron job scheduling in src/index.ts', () => {
         await import('./index');
       });
       expect(mockPrepare).toHaveBeenCalledWith(expect.stringContaining('redeemed_reaction_id'));
+      expect(mockPrepare).toHaveBeenCalledWith(expect.stringContaining('single_use_only'));
+      expect(mockPrepare).toHaveBeenCalledWith(expect.stringContaining('upload_sha256'));
       expect(mockAppListen).not.toHaveBeenCalled();
       expect(mockEnd).toHaveBeenCalledTimes(1);
       expect(process.exitCode).toBe(1);

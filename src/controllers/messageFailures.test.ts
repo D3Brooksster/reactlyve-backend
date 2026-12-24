@@ -249,9 +249,33 @@ describe('one-time reaction initialization', () => {
     await initReaction(request('b', 'legacy'), res);
     expect(res.status).toHaveBeenLastCalledWith(403);
     await initReaction(request('a', null), res);
-    expect(res.status).toHaveBeenLastCalledWith(200);
-    expect(res.json).toHaveBeenLastCalledWith({ reactionId: 'reaction-a' });
+    expect(res.status).toHaveBeenLastCalledWith(400);
     expect(tx.mock.calls.some(([sql]) => /INSERT INTO|UPDATE (users|message_links)/.test(sql))).toBe(false);
+  });
+
+  it('blocks a second recording start for the same recipient session', async () => {
+    setup();
+    const req = request();
+    req.body.oneTake = true;
+    const res = response();
+    await initReaction(req, res);
+    expect(res.status).toHaveBeenLastCalledWith(201);
+    await initReaction(req, res);
+    expect(res.status).toHaveBeenLastCalledWith(409);
+    expect(res.json).toHaveBeenLastCalledWith(expect.objectContaining({ code: 'REACTION_ALREADY_STARTED' }));
+    expect(tx.mock.calls.filter(([sql]) => sql.includes('INSERT INTO reactions'))).toHaveLength(1);
+  });
+
+  it('rejects a missing passcode even when a valid link is supplied', async () => {
+    tx.mockImplementation(async (sql: string) => {
+      if (sql.includes('FROM messages')) return rows({ senderid: 'u', passcode: 'pin' });
+      if (sql.includes('FROM message_links')) return rows({ onetime: true });
+      return written;
+    });
+    const res = response();
+    await initReaction(request(), res);
+    expect(res.status).toHaveBeenCalledWith(403);
+    expect(tx.mock.calls.some(([sql]) => /INSERT INTO|UPDATE /.test(sql))).toBe(false);
   });
 
   it('counts the first reaction after a month-end sender lock wait exactly once', async () => {
@@ -265,6 +289,7 @@ describe('one-time reaction initialization', () => {
       tx.mockImplementation(async (sql: string, args: unknown[]) => {
         if (sql === 'BEGIN') transactionStart = new Date();
         if (sql.includes('FROM messages')) return rows({ senderid: 'u', max_reactions_allowed: null });
+        if (sql.includes('FROM message_links')) return rows({ onetime: false });
         if (sql.includes('FROM reactions')) return rows();
         if (sql.includes('FROM users')) {
           jest.setSystemTime(after);
@@ -281,9 +306,9 @@ describe('one-time reaction initialization', () => {
         return written;
       });
       const res = response();
-      await initReaction(request('a', null), res);
+      await initReaction(request('a'), res);
       expect(res.status).toHaveBeenLastCalledWith(201);
-      await initReaction(request('b', null), res);
+      await initReaction(request('b'), res);
       expect(res.status).toHaveBeenLastCalledWith(403);
       expect(resetDate).toEqual(after);
       expect(tx.mock.calls.filter(([sql]) => sql.includes('INSERT INTO reactions'))).toHaveLength(1);

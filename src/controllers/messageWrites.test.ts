@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import type { Request, Response } from 'express';
 import pool, { query } from '../config/database.config';
 import { deleteFromCloudinary, uploadVideoToCloudinary } from '../utils/cloudinaryUtils';
@@ -43,11 +44,11 @@ beforeEach(() => {
 });
 afterEach(() => { jest.restoreAllMocks(); });
 
-function send() {
+function send(req = request()) {
   return new Promise<Response>(resolve => {
     const res = response();
     (res.json as jest.Mock).mockImplementation(() => resolve(res));
-    sendMessage(request(), res);
+    sendMessage(req, res);
   });
 }
 
@@ -73,6 +74,17 @@ describe('message sends', () => {
       expect(remove).toHaveBeenCalledWith(video);
     }
   );
+
+  it('saves the one-time-only rule and forces the first link to be single use', async () => {
+    setup();
+    const req = request();
+    req.body = { content: 'hello', singleUseOnly: 'true', onetime: 'false' };
+    const res = await send(req);
+    expect(res.status).toHaveBeenCalledWith(201);
+    expect(res.json).toHaveBeenCalledWith(expect.objectContaining({ singleUseOnly: true, onetime: true }));
+    expect(tx.mock.calls.find(([sql]) => sql.includes('INSERT INTO messages'))?.[1][12]).toBe(true);
+    expect(tx.mock.calls.find(([sql]) => sql.includes('INSERT INTO message_links'))?.[1][3]).toBe(true);
+  });
 
   it('checks the locked quota even when the request snapshot has one slot left', async () => {
     setup('', { ...sender, current_messages_this_month: 1 });
@@ -162,6 +174,16 @@ describe('idempotent one-time links', () => {
     expect(res.status).toHaveBeenCalledWith(409);
   });
 
+  it('prevents later reusable links on one-time-only messages', async () => {
+    read.mockResolvedValueOnce(rows({ id: 'r', senderid: 'u', single_use_only: true }));
+    const req = request();
+    req.body.onetime = false;
+    const res = response();
+    await createMessageLink(req, res);
+    expect(res.status).toHaveBeenCalledWith(409);
+    expect(read).toHaveBeenCalledTimes(1);
+  });
+
   it('rejects malformed keys before writing', async () => {
     const res = await create([key]);
     expect(res.status).toHaveBeenCalledWith(400);
@@ -210,7 +232,7 @@ describe('reaction video persistence', () => {
 
   it.each(['missing reaction', 'zero updates', 'database failure'])('does not report success on %s', async problem => {
     tx.mockImplementation(async (sql: string) => {
-      if (sql.includes('FROM reactions')) return problem === 'missing reaction' ? rows() : rows({ videourl: oldVideo });
+      if (sql.includes('FROM reactions')) return problem === 'missing reaction' ? rows() : rows({ videourl: null });
       if (sql.includes('UPDATE reactions')) {
         if (problem === 'database failure') throw new Error('database failure');
         return rows();
@@ -225,14 +247,40 @@ describe('reaction video persistence', () => {
     expect(remove).toHaveBeenCalledWith(video);
   });
 
-  it('queues only the superseded file inside a successful replacement', async () => {
+  const digest = createHash('sha256').update('video').digest('hex');
+
+  it('stores the digest with the first clip', async () => {
+    tx.mockImplementation(async (sql: string) => sql.includes('FROM reactions') ? rows({ videourl: null }) : written);
+    const res = response();
+    await uploadReactionVideo(request(), res);
+    expect(res.status).toHaveBeenCalledWith(200);
+    expect(tx).toHaveBeenCalledWith(expect.stringContaining('upload_sha256 = $8'), expect.arrayContaining([digest]));
+    expect(tx).toHaveBeenLastCalledWith('COMMIT');
+    expect(remove).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    [digest, 200], ['another', 409], [null, 409]
+  ])('checks a saved recording (%s) before sending anything to storage', async (saved, status) => {
+    read.mockReset().mockResolvedValueOnce(rows({ messageid: 'm', videourl: oldVideo, upload_sha256: saved }));
+    const res = response();
+    await uploadReactionVideo(request(), res);
+    expect(res.status).toHaveBeenCalledWith(status);
+    if (status === 200) expect(res.json).toHaveBeenCalledWith({ success: true, alreadyUploaded: true });
+    expect(upload).not.toHaveBeenCalled();
+    expect(remove).not.toHaveBeenCalled();
+    expect(connect).not.toHaveBeenCalled();
+  });
+
+  it('keeps the winning clip when a different upload finishes concurrently', async () => {
     tx.mockImplementation(async (sql: string) => sql.includes('FROM reactions')
       ? rows({ videourl: oldVideo, original_videourl: oldVideo }) : written);
     const res = response();
     await uploadReactionVideo(request(), res);
-    expect(res.status).toHaveBeenCalledWith(200);
-    expect(tx).toHaveBeenCalledWith(expect.stringContaining('INSERT INTO pending_media_deletions'), [[oldVideo]]);
-    expect(tx).toHaveBeenLastCalledWith('COMMIT');
-    expect(remove).not.toHaveBeenCalled();
+    expect(res.status).toHaveBeenCalledWith(409);
+    expect(tx).toHaveBeenLastCalledWith('ROLLBACK');
+    expect(tx.mock.calls.some(([sql]) => sql.includes('UPDATE reactions'))).toBe(false);
+    expect(remove).toHaveBeenCalledTimes(1);
+    expect(remove).toHaveBeenCalledWith(video);
   });
 });

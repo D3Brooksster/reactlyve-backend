@@ -92,8 +92,9 @@ function onListening() {
 }
 
 // The deployment must be able to record a redemption before it accepts traffic.
-const migration = join(__dirname, '../migrations/202612241200_link_redemption.sql');
-pool.query(readFileSync(migration, 'utf8')).then(() => {
+const migrations = ['202612241200_link_redemption.sql', '202612241500_first_reaction.sql'];
+const prepareMessages = migrations.map(file => readFileSync(join(__dirname, '../migrations', file), 'utf8'));
+pool.query(prepareMessages.join('\n')).then(() => {
   const server = app.listen(PORT, onListening);
   server.setTimeout(300000);
 }).catch(async error => {

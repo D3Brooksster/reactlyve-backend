@@ -1,7 +1,6 @@
 import { Request, Response } from 'express';
 import type { PoolClient } from 'pg';
 import { persistUpload } from '../utils/persistUpload';
-import { queueMediaDeletion } from '../jobs/mediaCleanup';
 import multer from 'multer';
 import { v2 as cloudinary } from 'cloudinary';
 import { query } from '../config/database.config';
@@ -40,6 +39,24 @@ class WriteRejected extends Error {
   constructor(readonly status: number, message: string) {
     super(message);
   }
+}
+
+// The initial row records a start, not delivery. Only count persisted content.
+function deliveryFields(reaction: {
+  videourl?: string | null;
+  moderation_status?: string | null;
+  has_reply?: boolean;
+}, hasReply = Boolean(reaction.has_reply)) {
+  const hasVideo = Boolean(reaction.videourl);
+  const moderationStatus = reaction.moderation_status ?? null;
+  let deliveryStatus = hasReply ? 'received' : 'opened';
+  if (hasVideo) {
+    if (moderationStatus === 'rejected') deliveryStatus = 'unavailable';
+    else if (moderationStatus && !['approved', 'not_required'].includes(moderationStatus)) {
+      deliveryStatus = 'processing';
+    } else deliveryStatus = 'ready';
+  }
+  return { deliveryStatus, hasVideo, hasReply, moderationStatus };
 }
 
 function needsUsageReset(lastReset: Date | string | null | undefined, now = new Date()): boolean {
@@ -257,7 +274,8 @@ export const sendMessage = (req: Request, res: Response) => {
         }
       }
 
-      const onetime = req.body.onetime === 'true' || req.body.onetime === true;
+      const singleUseOnly = req.body.singleUseOnly === 'true' || req.body.singleUseOnly === true;
+      const onetime = singleUseOnly || req.body.onetime === 'true' || req.body.onetime === true;
       const { link: shareableLink, id: linkId } = generateShareableLink();
       const mediaSize = req.file ? req.file.size : null;
 
@@ -281,10 +299,10 @@ export const sendMessage = (req: Request, res: Response) => {
 
         const { rows: [created] } = await client.query(
           `INSERT INTO messages (senderid, content, imageurl, passcode, shareablelink, mediatype, reaction_length,
-                                media_size, max_reactions_allowed, moderation_status, moderation_details, original_imageurl)
-           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12) RETURNING *`,
+                                media_size, max_reactions_allowed, moderation_status, moderation_details, original_imageurl, single_use_only)
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13) RETURNING *`,
           [senderId, content, mediaUrl, passcode || null, shareableLink, mediaType, validatedReactionLength,
-           mediaSize, sender.max_reactions_per_message ?? null, moderationStatus, moderationDetails, originalUrl]
+           mediaSize, sender.max_reactions_per_message ?? null, moderationStatus, moderationDetails, originalUrl, singleUseOnly]
         );
         if (!created?.id) throw new Error('Message insert returned no ID');
 
@@ -317,6 +335,7 @@ export const sendMessage = (req: Request, res: Response) => {
         mediaSize: message.media_size,
         shareableLink: message.shareablelink,
         onetime,
+        singleUseOnly,
         reactionLength: message.reaction_length,
         maxReactionsAllowed: message.max_reactions_allowed, // Include new field in response
         createdAt: new Date(message.createdat).toISOString(),
@@ -354,20 +373,27 @@ export const getAllMessages = async (req: Request, res: Response): Promise<void>
         const countResult = await query('SELECT COUNT(*) FROM messages WHERE senderid = $1', [senderId]);
         const totalMessages = parseInt(countResult.rows[0]?.count || '0', 10);
     
-        const viewedResult = await query('SELECT COUNT(*) FROM messages WHERE senderid = $1 AND viewed = true', [senderId]);
-        const viewedMessages = parseInt(viewedResult.rows[0]?.count || '0', 10);
-    
-        const reactionResult = await query(
-          `SELECT COUNT(*) FROM reactions r
-           INNER JOIN messages m ON r.messageid = m.id
-           WHERE m.senderid = $1`,
+        // A sender reading their own details must never count as a recipient opening a link.
+        // Older 'viewed' flags also included those visits, so use actual reaction starts.
+        const { rows: [stats] } = await query(
+          `SELECT COUNT(DISTINCT r.messageid) AS opened,
+                  COUNT(*) FILTER (WHERE delivered) AS delivered,
+                  COUNT(DISTINCT r.messageid) FILTER (WHERE delivered) AS responded
+           FROM (
+             SELECT r.messageid, (NULLIF(r.videourl, '') IS NOT NULL OR
+               EXISTS (SELECT 1 FROM replies p WHERE p.reactionid = r.id)) AS delivered
+             FROM reactions r JOIN messages m ON r.messageid = m.id
+             WHERE m.senderid = $1
+           ) r`,
           [senderId]
         );
-        const totalReactions = parseInt(reactionResult.rows[0]?.count || '0', 10);
-    
+        const viewedMessages = Number(stats.opened);
+        const totalReactions = Number(stats.delivered);
+        const respondedMessages = Number(stats.responded);
+
         // Fetch messages
         const { rows: messages } = await query(
-          `SELECT id, content, imageurl, shareablelink, passcode, viewed, createdat, updatedat, reaction_length, media_size, max_reactions_allowed
+          `SELECT id, content, imageurl, mediatype, shareablelink, passcode, single_use_only, createdat, updatedat, reaction_length, media_size, max_reactions_allowed
            FROM messages 
            WHERE senderid = $1 
            ORDER BY createdat DESC 
@@ -382,9 +408,10 @@ export const getAllMessages = async (req: Request, res: Response): Promise<void>
     
         if (messageIds.length > 0) {
           const { rows: reactions } = await query(
-            `SELECT id, messageid, name, createdat
-             FROM reactions
-             WHERE messageid = ANY($1::uuid[])`,
+            `SELECT r.id, r.messageid, r.name, r.createdat, r.videourl, r.moderation_status,
+                    EXISTS (SELECT 1 FROM replies p WHERE p.reactionid = r.id) AS has_reply
+             FROM reactions r
+             WHERE r.messageid = ANY($1::uuid[])`,
             [messageIds]
           );
     
@@ -395,6 +422,7 @@ export const getAllMessages = async (req: Request, res: Response): Promise<void>
             map[msgId].push({
               id: reaction.id,
               name: reaction.name,
+              ...deliveryFields(reaction),
               createdAt: new Date(reaction.createdat).toISOString()
             });
             return map;
@@ -412,7 +440,9 @@ export const getAllMessages = async (req: Request, res: Response): Promise<void>
 
           return {
             ...msg,
-            shareablelink: visibleShareableLink(msg.shareablelink),
+            singleUseOnly: msg.single_use_only,
+            viewed: reactions_used > 0,
+            shareablelink: msg.single_use_only ? null : visibleShareableLink(msg.shareablelink),
             mediaSize: msg.media_size,
             reactions: reactionMap[msg.id] || [],
             reactions_used,
@@ -439,7 +469,7 @@ export const getAllMessages = async (req: Request, res: Response): Promise<void>
               : '0%',
             totalReactions,
             reactionRate: totalMessages > 0
-              ? ((totalReactions / totalMessages) * 100).toFixed(2) + '%'
+              ? ((respondedMessages / totalMessages) * 100).toFixed(2) + '%'
               : '0%'
           }
         });
@@ -461,7 +491,7 @@ export const getMessageById = async (req: Request, res: Response): Promise<void>
       return;
     }
 
-    const { rows: messageRows } = await query('SELECT * FROM messages WHERE id = $1', [id]);
+    const { rows: messageRows } = await query('SELECT * FROM messages WHERE id = $1 AND senderid = $2', [id, (req.user as AppUser | undefined)?.id]);
     if (!messageRows.length) {
       res.status(404).json({ error: 'Message not found' });
       return;
@@ -469,12 +499,11 @@ export const getMessageById = async (req: Request, res: Response): Promise<void>
 
     const message = messageRows[0];
 
-    // Mark message as viewed asynchronously
-    query('UPDATE messages SET viewed = true WHERE id = $1', [message.id]).catch(err => {
-      console.error('Failed to mark message as viewed:', err);
-    });
-
-    const { rows: reactions } = await query('SELECT * FROM reactions WHERE messageid = $1 ORDER BY createdat ASC', [id]);
+    const { rows: reactions } = await query(
+      `SELECT id, messageid, name, videourl, thumbnailurl, duration, moderation_status,
+              moderation_details, createdat, updatedat FROM reactions WHERE messageid = $1 ORDER BY createdat ASC`,
+      [id]
+    );
 
     const reactions_used = reactions.length;
     let reactions_remaining: number | null = null;
@@ -488,6 +517,7 @@ export const getMessageById = async (req: Request, res: Response): Promise<void>
       const reactionFilename = buildFilename(message.content, reaction.name || null, 'reaction', reaction.createdat, reaction.videourl);
       return {
         ...reaction,
+        ...deliveryFields(reaction, replies.length > 0),
         createdAt: new Date(reaction.createdat).toISOString(),
         updatedAt: new Date(reaction.updatedat).toISOString(),
         downloadUrl: generateDownloadUrl(reaction.videourl, reactionFilename),
@@ -513,7 +543,9 @@ export const getMessageById = async (req: Request, res: Response): Promise<void>
 
     res.status(200).json({
       ...message,
-      shareablelink: visibleShareableLink(message.shareablelink),
+      singleUseOnly: message.single_use_only,
+      viewed: reactions_used > 0,
+      shareablelink: message.single_use_only ? null : visibleShareableLink(message.shareablelink),
       reaction_length: message.reaction_length, // Ensure reaction_length is in the response
       mediaSize: message.media_size,
       createdAt: new Date(message.createdat).toISOString(),
@@ -627,7 +659,8 @@ export const updateMessage = async (req: Request, res: Response): Promise<void> 
       imageUrl: updatedMessage.imageurl,
       mediaType: updatedMessage.mediatype,
       mediaSize: updatedMessage.media_size,
-      shareableLink: visibleShareableLink(updatedMessage.shareablelink),
+      singleUseOnly: updatedMessage.single_use_only,
+      shareableLink: updatedMessage.single_use_only ? null : visibleShareableLink(updatedMessage.shareablelink),
       passcode: updatedMessage.passcode,
       reactionLength: updatedMessage.reaction_length,
       createdAt: new Date(updatedMessage.createdat).toISOString(),
@@ -673,6 +706,11 @@ export const createMessageLink = async (req: Request, res: Response): Promise<vo
     return;
   }
 
+  if (message.single_use_only && !onetime) {
+    res.status(409).json({ error: 'This message only supports one-time links.' });
+    return;
+  }
+
   // Use the row UUID for deduplication. The public token is always server-generated.
   const requestId = idempotencyKey ?? crypto.randomUUID();
   const generated = generateShareableLink();
@@ -707,7 +745,7 @@ export const getMessageLinks = async (req: Request, res: Response): Promise<void
     return;
   }
   const user = req.user as AppUser;
-  const { rows: msgRows } = await query('SELECT senderid FROM messages WHERE id = $1', [id]);
+  const { rows: msgRows } = await query('SELECT senderid, single_use_only FROM messages WHERE id = $1', [id]);
   if (!msgRows.length) {
     res.status(404).json({ error: 'Message not found' });
     return;
@@ -723,6 +761,7 @@ export const getMessageLinks = async (req: Request, res: Response): Promise<void
   const liveOneTime = rows.filter(r => r.onetime && !r.viewed).length;
   const expiredOneTime = rows.filter(r => r.onetime && r.viewed).length;
   res.status(200).json({
+    singleUseOnly: msgRows[0].single_use_only,
     links: rows.map(r => ({
       id: r.link_id,
       onetime: r.onetime,
@@ -807,7 +846,7 @@ export const deleteAllReactionsForMessage = async (req: Request, res: Response):
 
   try {
     // Verify Message Exists
-    const messageExistsResult = await query('SELECT id FROM messages WHERE id = $1', [messageId]);
+    const messageExistsResult = await query('SELECT id FROM messages WHERE id = $1 AND senderid = $2', [messageId, (req.user as AppUser | undefined)?.id]);
     if (messageExistsResult.rows.length === 0) {
       res.status(404).json({ error: 'Message not found.' });
       return;
@@ -894,7 +933,10 @@ export const deleteReactionById = async (req: Request, res: Response): Promise<v
 
   try {
     // Fetch Reaction to get videoUrl
-    const reactionQueryResult = await query('SELECT videourl FROM reactions WHERE id = $1', [reactionId]);
+    const reactionQueryResult = await query(
+      'SELECT r.videourl FROM reactions r JOIN messages m ON r.messageid = m.id WHERE r.id = $1 AND m.senderid = $2',
+      [reactionId, (req.user as AppUser | undefined)?.id]
+    );
 
     if (reactionQueryResult.rows.length === 0) {
       res.status(404).json({ error: 'Reaction not found.' });
@@ -964,7 +1006,7 @@ export const getMessageByShareableLink = async (req: Request, res: Response): Pr
       return;
     }
     const { rows } = await query(
-      `SELECT m.*, ml.onetime, ml.viewed, ml.passcode
+      `SELECT m.*, ml.onetime, ml.viewed
        FROM message_links ml
        JOIN messages m ON ml.message_id = m.id
        WHERE ml.link_id = $1`,
@@ -974,7 +1016,7 @@ export const getMessageByShareableLink = async (req: Request, res: Response): Pr
     let message = rows[0];
     if (!message) {
       const shareableLink = legacyShareableUrl(linkId);
-      const legacy = await query('SELECT * FROM messages WHERE shareablelink = $1', [shareableLink]);
+      const legacy = await query('SELECT * FROM messages WHERE shareablelink = $1 AND single_use_only IS NOT TRUE', [shareableLink]);
       if (!legacy.rows.length) {
         res.status(404).json({ error: 'Message not found' });
         return;
@@ -983,6 +1025,10 @@ export const getMessageByShareableLink = async (req: Request, res: Response): Pr
     }
 
     const linkViewed = message.viewed || false;
+    if (message.onetime && linkViewed) {
+      res.status(410).json({ error: 'Link expired' });
+      return;
+    }
     const hasPasscode = !!message.passcode;
 
     if (hasPasscode) {
@@ -1005,6 +1051,8 @@ export const getMessageByShareableLink = async (req: Request, res: Response): Pr
       id: message.id,
       content: message.content,
       imageUrl: message.imageurl,
+      mediaType: message.mediatype ?? null,
+      moderationStatus: message.moderation_status,
       hasPasscode: false,
       onetime: message.onetime || false,
       linkViewed,
@@ -1042,7 +1090,7 @@ export const verifyMessagePasscode = async (req: Request, res: Response): Promis
     let message = rows[0];
     if (!message) {
       const shareableLink = legacyShareableUrl(id);
-      const legacy = await query('SELECT * FROM messages WHERE shareablelink = $1', [shareableLink]);
+      const legacy = await query('SELECT * FROM messages WHERE shareablelink = $1 AND single_use_only IS NOT TRUE', [shareableLink]);
       if (!legacy.rows.length) {
         res.status(404).json({ error: 'Message not found' });
         return;
@@ -1052,15 +1100,14 @@ export const verifyMessagePasscode = async (req: Request, res: Response): Promis
 
     const linkViewed = message.viewed || false;
 
-    if (message.passcode !== passcode) {
+    if (message.onetime && linkViewed) {
+      res.status(410).json({ error: 'Link expired' });
+      return;
+    }
+    if (!message.passcode || message.passcode !== passcode) {
       res.status(403).json({ error: 'Invalid passcode', verified: false });
       return;
     }
-
-    // Mark message as viewed asynchronously
-    query('UPDATE messages SET viewed = true WHERE id = $1', [message.id]).catch(err => {
-      console.error('Failed to mark message as viewed after passcode verification:', err);
-    });
 
     const messageFilename = message.imageurl
       ? buildFilename(message.content, null, 'message', message.createdat, message.imageurl)
@@ -1072,6 +1119,9 @@ export const verifyMessagePasscode = async (req: Request, res: Response): Promis
         id: message.id,
         content: message.content,
         imageUrl: message.imageurl,
+        mediaType: message.mediatype ?? null,
+        moderationStatus: message.moderation_status,
+        reaction_length: message.reaction_length,
         hasPasscode: true,
         onetime: message.onetime || false,
         linkViewed,
@@ -1086,128 +1136,6 @@ export const verifyMessagePasscode = async (req: Request, res: Response): Promis
   } catch (error) {
     console.error('Error verifying passcode:', error);
     res.status(500).json({ error: 'Failed to verify passcode' });
-    return;
-  }
-};
-
-export const recordReaction = async (req: Request, res: Response): Promise<void> => {
-  if (process.env.NODE_ENV === 'development') {
-    console.log("[RecordReactionLog] Entering function. req.params.id:", req.params.id);
-  }
-  try {
-
-    const { id: messageId_param } = req.params; // Message ID or shareable link part
-    const { name } = req.body; // Name for the reaction (optional)
-
-    // 1. Fetch Message Details (primarily to resolve shareable link to actual ID, and get senderid for isreply update)
-    // Limits (per-message, sender's monthly) are now assumed to be handled by initReaction.
-    const messageQueryText = `
-      SELECT
-        id AS actual_message_id,
-        senderid
-        -- max_reactions_allowed is no longer needed here for limit checks
-      FROM messages
-      WHERE id = $1 OR shareablelink LIKE $2`;
-    const messageResult = await query(messageQueryText, [messageId_param, `%${messageId_param}%`]);
-
-    if (messageResult.rows.length === 0) {
-      if (process.env.NODE_ENV === 'development') {
-        console.log(`[RecordReactionLog] Message not found for param: ${messageId_param}`);
-      }
-      res.status(404).json({ error: 'Message not found.' });
-      return;
-    }
-    const messageDetails = messageResult.rows[0];
-    const actualMessageId = messageDetails.actual_message_id; // This is the true UUID of the message
-    // messageSenderId is available from messageDetails.senderid for updating 'isreply' via actualMessageId.
-    if (process.env.NODE_ENV === 'development') {
-      console.log(`[RecordReactionLog] Resolved message. Actual ID: ${actualMessageId}, Sender ID: ${messageDetails.senderid}`);
-    }
-
-    // Limit checks (sender and per-message) are now handled by initReaction.
-    // Reactor authentication is handled by middleware.
-    // This function now directly proceeds to file upload and reaction recording.
-
-    if (!req.file) {
-      if (process.env.NODE_ENV === 'development') {
-        console.log("[RecordReactionLog] No reaction video provided.");
-      }
-      res.status(400).json({ error: 'No reaction video provided' });
-      return;
-    }
-
-    const senderPrefRes = await query('SELECT moderate_videos FROM users WHERE id = $1', [messageDetails.senderid]);
-    const moderateVideos = senderPrefRes.rows.length ? senderPrefRes.rows[0].moderate_videos === true : false;
-
-    if (process.env.NODE_ENV === 'development') {
-      console.log('[recordReaction] sender moderate_videos:', moderateVideos);
-    }
-
-    const { secure_url: actualVideoUrl, thumbnail_url: actualThumbnailUrl, duration: videoDuration, moderation: vidModeration } = await uploadVideoToCloudinaryWithRetry(
-      req.file.buffer,
-      req.file.size,
-      'reactions',
-      moderateVideos ? { moderation: 'aws_rek_video' } : {}
-    );
-    const durationInSeconds = videoDuration !== null ? Math.round(videoDuration) : 0;
-    if (process.env.NODE_ENV === 'development') {
-      console.log(`[RecordReactionLog] Video uploaded. URL: ${actualVideoUrl}, Thumbnail: ${actualThumbnailUrl}, Duration: ${durationInSeconds}s`);
-    }
-
-    let moderationStatus = 'not_required';
-    let moderationDetails: string | null = null;
-    let originalVideoUrl = actualVideoUrl;
-    if (moderateVideos) {
-      if (vidModeration) {
-        const mod = Array.isArray(vidModeration) ? vidModeration[0] : vidModeration;
-        if (typeof mod === 'object') {
-          moderationStatus = mod.status || 'pending';
-        } else if (typeof mod === 'string') {
-          moderationStatus = mod;
-        }
-        moderationDetails = JSON.stringify(mod);
-        if (process.env.NODE_ENV === 'development') {
-          console.log('[Moderation] Reaction video moderation result:', mod);
-        }
-      } else {
-        moderationStatus = 'pending';
-        if (process.env.NODE_ENV === 'development') {
-          console.log('[Moderation] Reaction video moderation pending');
-        }
-      }
-    }
-
-    const reactionInsertQuery = `
-      INSERT INTO reactions (messageid, videourl, thumbnailurl, duration, createdat, updatedat${name ? ', name' : ''}, moderation_status, moderation_details, original_videourl)
-      VALUES ($1, $2, $3, $4, NOW(), NOW()${name ? ', $5' : ''}, $${name ? '6' : '5'}, $${name ? '7' : '6'}, $${name ? '8' : '7'}) RETURNING id`;
-    const reactionQueryParams = [actualMessageId, actualVideoUrl, actualThumbnailUrl, durationInSeconds];
-    if (name) {
-      reactionQueryParams.push(name);
-    }
-    reactionQueryParams.push(moderationStatus, moderationDetails, originalVideoUrl);
-    const reactionId = await persistUpload(actualVideoUrl, async client => {
-      await markMessageReplied(client, actualMessageId);
-      const { rows: [inserted] } = await client.query(reactionInsertQuery, reactionQueryParams);
-      if (!inserted?.id) throw new Error('Reaction insert returned no ID');
-      return inserted.id;
-    }, async id => {
-      const saved = await query('SELECT 1 FROM reactions WHERE id = $1 AND original_videourl = $2',
-        [id, actualVideoUrl]);
-      return saved.rows.length > 0;
-    });
-    res.status(201).json({
-      success: true,
-      message: 'Reaction recorded successfully',
-      reactionId
-    });
-
-  } catch (error) {
-    if (error instanceof WriteRejected) {
-      res.status(error.status).json({ error: error.message });
-      return;
-    }
-    console.error('[RecordReactionLog] Error during reaction recording process:', error);
-    res.status(500).json({ error: 'Failed to record reaction due to a server error.' });
     return;
   }
 };
@@ -1326,10 +1254,13 @@ export const getReactionById = async (req: Request, res: Response): Promise<void
       const { id } = req.params;
 
       const { rows } = await query(
-        `SELECT id, messageid, videourl, thumbnailurl, duration, name, createdat
+        `SELECT id, messageid, videourl, thumbnailurl, duration, name, createdat,
+                moderation_status, moderation_details
          FROM reactions
-         WHERE id = $1`,
-        [id]
+         WHERE id = $1 AND EXISTS (
+           SELECT 1 FROM messages WHERE id = reactions.messageid AND senderid = $2
+         )`,
+        [id, (req.user as AppUser | undefined)?.id]
       );
 
       if (!rows.length) {
@@ -1347,6 +1278,7 @@ export const getReactionById = async (req: Request, res: Response): Promise<void
 
       res.status(200).json({
         ...reaction,
+        ...deliveryFields(reaction, replyRes.rows.length > 0),
         createdAt: new Date(reaction.createdat).toISOString(),
         downloadUrl: generateDownloadUrl(reaction.videourl, reactionFilename),
         replies: replyRes.rows.map(r => {
@@ -1372,19 +1304,11 @@ export const getReactionById = async (req: Request, res: Response): Promise<void
   };
 
 export const deleteMessageAndReaction = async (req: Request, res: Response): Promise<void> => {
-  const { id: paramId } = req.params; // paramId can be message UUID or shareableLink part
-
+  const { id } = req.params;
   try {
-    // 1. Fetch Message and its imageUrl
-    // Try finding by direct ID first, then by shareable link part.
-    let messageQueryResult = await query('SELECT id, imageurl FROM messages WHERE id = $1', [paramId]);
-    if (messageQueryResult.rows.length === 0) {
-      // Try finding by shareable link if not a direct UUID match (or if paramId wasn't a UUID)
-      // Constructing the like pattern for shareableLink
-      const shareableLinkPattern = `%/${paramId}`;
-      messageQueryResult = await query('SELECT id, imageurl FROM messages WHERE shareablelink LIKE $1', [shareableLinkPattern]);
-    }
-
+    const messageQueryResult = await query(
+      'SELECT id, imageurl FROM messages WHERE id = $1 AND senderid = $2', [id, (req.user as AppUser | undefined)?.id]
+    );
     if (messageQueryResult.rows.length === 0) {
       res.status(404).json({ error: 'Message not found' });
       return;
@@ -1483,29 +1407,31 @@ export const initReaction = async (req: Request, res: Response): Promise<void> =
     res.status(400).json({ error: 'Missing session ID' });
     return;
   }
-  if (linkId != null && typeof linkId !== 'string') {
+  if (typeof linkId !== 'string' || !linkId.trim()) {
     res.status(400).json({ error: 'Invalid link ID' });
     return;
   }
 
   try {
     const result = await inTransaction(async client => {
-      // Serialize initializations for this message, including retries without a link.
+      // Serialize link redemption and quota checks for this message.
       const { rows: [message] } = await client.query(
-        'SELECT senderid, max_reactions_allowed FROM messages WHERE id = $1 FOR UPDATE',
+        'SELECT senderid, max_reactions_allowed, shareablelink, single_use_only, passcode FROM messages WHERE id = $1 FOR UPDATE',
         [messageId]
       );
       if (!message) return { status: 404, body: { error: 'Message not found.' } };
 
-      let link;
-      if (linkId) {
-        const linkResult = await client.query(
-          `SELECT onetime, viewed, redeemed_reaction_id FROM message_links
-           WHERE link_id = $1 AND message_id = $2 FOR UPDATE`,
-          [linkId, messageId]
-        );
-        link = linkResult.rows[0];
-        if (!link) return { status: 404, body: { error: 'Link not found' } };
+      const { rows: [link] } = await client.query(
+        `SELECT onetime, viewed, redeemed_reaction_id FROM message_links
+         WHERE link_id = $1 AND message_id = $2 FOR UPDATE`,
+        [linkId, messageId]
+      );
+      const legacy = !message.single_use_only && message.shareablelink === legacyShareableUrl(linkId);
+      if ((!link && !legacy) || (message.single_use_only && !link?.onetime)) {
+        return { status: 404, body: { error: 'Link not found' } };
+      }
+      if (message.passcode && message.passcode !== req.body.passcode) {
+        return { status: 403, body: { error: 'Invalid passcode' } };
       }
 
       // A lost acknowledgement must not cost another use or another quota slot.
@@ -1516,6 +1442,9 @@ export const initReaction = async (req: Request, res: Response): Promise<void> =
       // A session may already have reacted through another link to this message.
       if (link?.onetime && link.viewed && (!existing || link.redeemed_reaction_id !== existing.id)) {
         return { status: 403, body: { error: 'Link expired' } };
+      }
+      if (existing && req.body.oneTake === true) {
+        return { status: 409, body: { code: 'REACTION_ALREADY_STARTED', error: 'This recording has already started.' } };
       }
       if (existing) return { status: 200, body: { reactionId: existing.id } };
 
@@ -1581,6 +1510,19 @@ export const initReaction = async (req: Request, res: Response): Promise<void> =
   }
 };
 
+class UploadAlreadySaved extends Error {}
+
+function checkFirstUpload(row: {
+  videourl?: string | null;
+  original_videourl?: string | null;
+  upload_sha256?: string | null;
+}, digest: string) {
+  if (row.upload_sha256 === digest) throw new UploadAlreadySaved();
+  if (row.videourl || row.original_videourl || row.upload_sha256) {
+    throw new WriteRejected(409, 'The first recording is already saved and cannot be replaced.');
+  }
+}
+
 export const uploadReactionVideo = async (req: Request, res: Response): Promise<void> => {
   const { reactionId } = req.params;
   if (!req.file) {
@@ -1589,13 +1531,16 @@ export const uploadReactionVideo = async (req: Request, res: Response): Promise<
   }
 
   try {
-    // Determine moderation preference based on the owner of the parent message
-    const reactionRes = await query('SELECT messageid FROM reactions WHERE id = $1', [reactionId]);
-    if (!reactionRes.rows.length) {
+    const digest = crypto.createHash('sha256').update(req.file.buffer).digest('hex');
+    const { rows: [reaction] } = await query(
+      'SELECT messageid, videourl, original_videourl, upload_sha256 FROM reactions WHERE id = $1', [reactionId]
+    );
+    if (!reaction) {
       res.status(404).json({ error: 'Reaction not found' });
       return;
     }
-    const messageId = reactionRes.rows[0].messageid;
+    checkFirstUpload(reaction, digest);
+    const messageId = reaction.messageid;
     const senderPrefRes = await query('SELECT senderid, moderate_videos FROM messages m JOIN users u ON m.senderid = u.id WHERE m.id = $1', [messageId]);
     const moderateVideos = senderPrefRes.rows.length ? senderPrefRes.rows[0].moderate_videos === true : false;
 
@@ -1637,9 +1582,9 @@ export const uploadReactionVideo = async (req: Request, res: Response): Promise<
 
     const updateQuery = `UPDATE reactions
        SET videourl = $1, thumbnailurl = $2, duration = $3, updatedat = NOW(),
-           moderation_status = $4, moderation_details = $5, original_videourl = $6
+           moderation_status = $4, moderation_details = $5, original_videourl = $6, upload_sha256 = $8
        WHERE id = $7`;
-    const updateParams = [actualVideoUrl, actualThumbnailUrl, duration, moderationStatus, moderationDetails, originalVideoUrl, reactionId];
+    const updateParams = [actualVideoUrl, actualThumbnailUrl, duration, moderationStatus, moderationDetails, originalVideoUrl, reactionId, digest];
 
     if (process.env.NODE_ENV === 'development') {
       console.log('[uploadReactionVideo] query:', updateQuery, 'params:', updateParams);
@@ -1648,18 +1593,15 @@ export const uploadReactionVideo = async (req: Request, res: Response): Promise<
     await persistUpload(actualVideoUrl, async client => {
       await markMessageReplied(client, messageId);
       const { rows: [previous] } = await client.query(
-        'SELECT videourl, original_videourl FROM reactions WHERE id = $1 AND messageid = $2 FOR UPDATE',
+        'SELECT videourl, original_videourl, upload_sha256 FROM reactions WHERE id = $1 AND messageid = $2 FOR UPDATE',
         [reactionId, messageId]
       );
       if (!previous) throw new WriteRejected(404, 'Reaction not found');
+      // Another request may have committed while Cloudinary was uploading.
+      checkFirstUpload(previous, digest);
 
       const result = await client.query(updateQuery, updateParams);
       if (result.rowCount !== 1) throw new WriteRejected(404, 'Reaction not found');
-
-      // A replacement should retire only the old asset, and only on commit.
-      await queueMediaDeletion(client,
-        [previous.videourl, previous.original_videourl].filter(url => url !== actualVideoUrl)
-      );
     }, async () => {
       const saved = await query('SELECT 1 FROM reactions WHERE id = $1 AND original_videourl = $2',
         [reactionId, actualVideoUrl]);
@@ -1669,10 +1611,14 @@ export const uploadReactionVideo = async (req: Request, res: Response): Promise<
     res.status(200).json({
       success: true,
       message: 'Video uploaded successfully',
-      videoUrl: actualVideoUrl, // ensure actualVideoUrl is passed in response
+      videoUrl: actualVideoUrl,
     });
     return;
   } catch (error) {
+    if (error instanceof UploadAlreadySaved) {
+      res.status(200).json({ success: true, alreadyUploaded: true });
+      return;
+    }
     if (error instanceof WriteRejected) {
       res.status(error.status).json({ error: error.message });
       return;
@@ -1690,9 +1636,11 @@ export const getReactionsByMessageId = async (req: Request, res: Response): Prom
     const { rows } = await query(
       `SELECT id, videourl, thumbnailurl, duration, createdat, updatedat 
        FROM reactions 
-       WHERE messageid = $1 
+       WHERE messageid = $1 AND EXISTS (
+         SELECT 1 FROM messages WHERE id = reactions.messageid AND senderid = $2
+       )
        ORDER BY createdat ASC`,
-      [messageId]
+      [messageId, (req.user as AppUser | undefined)?.id]
     );
 
     const formattedReactions = rows.map(reaction => ({
@@ -1716,7 +1664,7 @@ export const getReactionsByMessageId = async (req: Request, res: Response): Prom
 export const submitMessageForManualReview = async (req: Request, res: Response): Promise<void> => {
   const { id } = req.params;
   try {
-    const { rows } = await query('SELECT imageurl FROM messages WHERE id = $1', [id]);
+    const { rows } = await query('SELECT imageurl FROM messages WHERE id = $1 AND senderid = $2', [id, (req.user as AppUser | undefined)?.id]);
     if (!rows.length) {
       res.status(404).json({ error: 'Message not found' });
       return;
@@ -1739,7 +1687,7 @@ export const submitMessageForManualReview = async (req: Request, res: Response):
 export const submitReactionForManualReview = async (req: Request, res: Response): Promise<void> => {
   const { id } = req.params;
   try {
-    const { rows } = await query('SELECT videourl FROM reactions WHERE id = $1', [id]);
+    const { rows } = await query('SELECT videourl FROM reactions WHERE id = $1 AND EXISTS (SELECT 1 FROM messages WHERE id = reactions.messageid AND senderid = $2)', [id, (req.user as AppUser | undefined)?.id]);
     if (!rows.length) {
       res.status(404).json({ error: 'Reaction not found' });
       return;
