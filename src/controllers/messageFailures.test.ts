@@ -133,12 +133,19 @@ describe('one-time reaction initialization', () => {
     params: { messageId: 'm' }, body: { sessionid, linkId }
   } as unknown as Request);
 
-  function setup({ monthly = 1, perMessage = 1, fail = '', missLinkUpdate = false } = {}) {
+  function setup({ monthly = 1, perMessage = 1, fail = '', missLinkUpdate = false, specialUsed = null as number | null } = {}) {
     const redemptions = new Map<string, string | null>();
     const reactions = new Map<string, string>();
     tx.mockImplementation(async (sql: string, args: string[]) => {
       if (fail && sql.includes(fail)) throw new Error('write failed');
-      if (sql.includes('FROM messages')) return rows({ senderid: 'u', max_reactions_allowed: perMessage });
+      if (sql.includes('FROM messages')) return rows({
+        senderid: 'u', max_reactions_allowed: perMessage, special_occasion_reactions_used: specialUsed
+      });
+      if (sql.includes('UPDATE messages SET special_occasion_reactions_used')) {
+        if (specialUsed === null || specialUsed >= Number(args[1])) return rows();
+        specialUsed++;
+        return written;
+      }
       if (sql.includes('FROM message_links')) return rows({
         onetime: true, viewed: redemptions.has(args[0]), redeemed_reaction_id: redemptions.get(args[0])
       });
@@ -220,6 +227,31 @@ describe('one-time reaction initialization', () => {
       expect(tx.mock.calls.filter(([sql]) => sql.includes(statement))).toHaveLength(1);
     }
     expect(read).not.toHaveBeenCalled();
+  });
+
+  it('uses the final one-off reaction even when the monthly plan is full, then only permits a replay', async () => {
+    // Nine previous reactions have been deleted. Their slots must remain spent.
+    setup({ monthly: 0, perMessage: 10, specialUsed: 9 });
+    const res = response();
+    await initReaction(request('last', 'first'), res);
+    expect(res.status).toHaveBeenLastCalledWith(201);
+    await initReaction(request('last', 'first'), res);
+    expect(res.status).toHaveBeenLastCalledWith(200);
+    await initReaction(request('other', 'second'), res);
+    expect(res.status).toHaveBeenLastCalledWith(403);
+    expect(tx).toHaveBeenCalledWith(expect.stringContaining('special_occasion_reactions_used < $2'), ['m', 10]);
+    expect(tx.mock.calls.some(([sql]) => /FROM users|UPDATE users/.test(sql))).toBe(false);
+    expect(tx.mock.calls.filter(([sql]) => sql.includes('INSERT INTO reactions'))).toHaveLength(1);
+    expect(tx.mock.calls.filter(([sql]) => sql.includes('UPDATE message_links'))).toHaveLength(1);
+  });
+
+  it('rolls back the first one-off slot if the reaction write fails', async () => {
+    setup({ monthly: 0, specialUsed: 0, fail: 'INSERT INTO reactions' });
+    const res = response();
+    await initReaction(request(), res);
+    expect(res.status).toHaveBeenLastCalledWith(500);
+    expect(tx).toHaveBeenCalledWith(expect.stringContaining('special_occasion_reactions_used + 1'), ['m', 10]);
+    expect(tx).toHaveBeenLastCalledWith('ROLLBACK');
   });
 
   it('rejects non-string link IDs before looking up a reaction', async () => {

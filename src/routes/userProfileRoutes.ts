@@ -17,7 +17,7 @@ router.get('/me', requireAuth, getMyProfile);
 router.delete('/me', requireAuth, deleteMyAccount);
 
 // @route   PUT /api/profile/me
-// @desc    Update current user's profile (e.g., lastUsageResetDate)
+// @desc    Update current user's moderation preferences
 // @access  Private
 router.put('/me', requireAuth, updateMyProfile);
 

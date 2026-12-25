@@ -1,4 +1,5 @@
 import passport from 'passport';
+import { BASE_PLANS, FIXED_RESET_DATE } from '../plans';
 import { Strategy as GoogleStrategy } from 'passport-google-oauth20';
 import { query } from './database.config';
 import { AppUser } from '../entity/User'; // Changed User to AppUser
@@ -50,22 +51,22 @@ passport.use(new GoogleStrategy(
       // 2) Insert new user with role 'guest' and last_login and default limits
       const newUserResult = await query(
         `INSERT INTO users (
-           google_id, email, name, picture, role, last_login,
+           google_id, email, name, picture, role, plan_id, last_login,
            max_messages_per_month, current_messages_this_month,
            max_reactions_per_month, reactions_received_this_month,
            max_reactions_per_message, last_usage_reset_date,
            moderate_images, moderate_videos
          )
-         VALUES ($1, $2, $3, $4, 'guest', NOW(), $5, $6, $7, $8, $9, $10, $11, $12)
+         VALUES ($1, $2, $3, $4, 'guest', 'free', NOW(), $5, $6, $7, $8, $9, $10, $11, $12)
          RETURNING *`,
         [
           google_id, email, name, picture,
-          3,    // max_messages_per_month
+          BASE_PLANS.free.messages,
           0,    // current_messages_this_month
-          9,    // max_reactions_per_month
+          BASE_PLANS.free.reactions,
           0,    // current_reactions_this_month
-          3,    // max_reactions_per_message
-          '2999-01-19T00:00:00Z', // last_usage_reset_date
+          BASE_PLANS.free.perMessage,
+          FIXED_RESET_DATE,
           true, // moderate_images default for guests
           true  // moderate_videos default for guests
         ]

@@ -1,5 +1,6 @@
 import { Request, Response } from 'express';
-import type { PoolClient } from 'pg';
+import type { PoolClient, QueryResultRow } from 'pg';
+import { needsUsageReset, SPECIAL_OCCASION_REACTIONS } from '../plans';
 import { persistUpload } from '../utils/persistUpload';
 import multer from 'multer';
 import { v2 as cloudinary } from 'cloudinary';
@@ -57,12 +58,6 @@ function deliveryFields(reaction: {
     } else deliveryStatus = 'ready';
   }
   return { deliveryStatus, hasVideo, hasReply, moderationStatus };
-}
-
-function needsUsageReset(lastReset: Date | string | null | undefined, now = new Date()): boolean {
-  if (!lastReset) return true;
-  const last = new Date(lastReset);
-  return isNaN(last.getTime()) || last < new Date(now.getFullYear(), now.getMonth(), 1);
 }
 
 async function markMessageReplied(client: PoolClient, messageId: string) {
@@ -160,6 +155,35 @@ const explicitWithRetry = async (
   }
 };
 
+function sentMessage(message: QueryResultRow, onetime: boolean) {
+  return {
+    id: message.id,
+    senderId: message.senderid,
+    content: message.content,
+    imageUrl: message.imageurl,
+    mediaType: message.mediatype,
+    mediaSize: message.media_size,
+    shareableLink: message.shareablelink,
+    onetime,
+    singleUseOnly: message.single_use_only,
+    reactionLength: message.reaction_length,
+    maxReactionsAllowed: message.max_reactions_allowed,
+    specialOccasion: message.special_occasion_reactions_used != null,
+    createdAt: new Date(message.createdat).toISOString(),
+    updatedAt: new Date(message.updatedat).toISOString()
+  };
+}
+
+// Throwing inside persistUpload rolls back and cleans up any losing concurrent upload.
+class OccasionReplay extends Error {
+  constructor(readonly saved: QueryResultRow) { super('Special Occasion message already sent'); }
+}
+
+const occasionLookup = `SELECT m.*, ml.onetime AS original_onetime, ml.viewed AS original_viewed
+  FROM messages m LEFT JOIN message_links ml ON ml.message_id = m.id
+    AND right(m.shareablelink, length(ml.link_id::text) + 3) = '/m/' || ml.link_id
+  WHERE m.senderid = $1 AND m.special_occasion_request_id = $2`;
+
 // === Controllers ===
 export const sendMessage = (req: Request, res: Response) => {
   upload(req, res, async (err) => {
@@ -168,26 +192,27 @@ export const sendMessage = (req: Request, res: Response) => {
       return;
     }
 
-    // New Role-Based Authorization Check
-    if (!req.user) { 
-      // Should be caught by requireAuth, but as a safeguard or if requireAuth is somehow bypassed.
+    if (!req.user) {
       res.status(401).json({ error: 'Authentication required to send messages.' });
       return;
     }
 
-    const user = req.user as AppUser; // Assert type to access role
-
+    const user = req.user as AppUser;
+    const { content, passcode, reaction_length, useSpecialOccasion, specialOccasionRequestId } = req.body ?? {};
+    const senderId = user.id;
+    const special = useSpecialOccasion === 'true' || useSpecialOccasion === true;
+    const singleUseOnly = req.body?.singleUseOnly === 'true' || req.body?.singleUseOnly === true;
+    const onetime = singleUseOnly || req.body?.onetime === 'true' || req.body?.onetime === true;
     try {
-      // Avoid an unnecessary upload for a known full quota. The final decision
-      // is made from the locked database row, not this request snapshot.
-      if (!needsUsageReset(user.last_usage_reset_date) && user.max_messages_per_month != null &&
-          user.max_messages_per_month >= 0 && (user.current_messages_this_month ?? 0) >= user.max_messages_per_month) {
-        res.status(403).json({ error: 'Message limit reached for this month.' });
-        return;
+      if (special) {
+        if (typeof specialOccasionRequestId !== 'string' ||
+            !/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(specialOccasionRequestId)) {
+          throw new WriteRejected(400, 'A valid Special Occasion request ID is required.');
+        }
+      } else if ((useSpecialOccasion !== undefined && useSpecialOccasion !== false && useSpecialOccasion !== 'false') ||
+                 specialOccasionRequestId !== undefined) {
+        throw new WriteRejected(400, 'Invalid Special Occasion selection.');
       }
-
-      const { content, passcode, reaction_length } = req.body; // Extract reaction_length
-      const senderId = user.id; // Use user.id from the asserted user
 
       // Validate reaction_length
       let validatedReactionLength = 15; // Default value
@@ -204,14 +229,40 @@ export const sendMessage = (req: Request, res: Response) => {
         return;
       }
 
+      const mediaSize = req.file ? req.file.size : null;
+      const mediaType = req.file ? (req.file.mimetype.startsWith('image/') ? 'image' : 'video') : null;
+
+      function checkExisting(existing?: QueryResultRow) {
+        if (!existing) return;
+        // An idempotent retry must not issue another link or restore a revoked one.
+        if (!visibleShareableLink(existing.shareablelink) || existing.original_onetime !== onetime ||
+            (onetime && existing.original_viewed) || existing.single_use_only !== singleUseOnly ||
+            existing.content !== content || existing.passcode !== (passcode || null) ||
+            Number(existing.reaction_length) !== validatedReactionLength || existing.mediatype !== mediaType ||
+            Number(existing.media_size) !== Number(mediaSize)) {
+          throw new WriteRejected(409, 'This Special Occasion message was already created. Check your dashboard.');
+        }
+        throw new OccasionReplay(existing);
+      }
+
+      // Avoid an unnecessary upload. The final decision uses a locked sender row.
+      if (special) {
+        const existing = await query(occasionLookup, [senderId, specialOccasionRequestId]);
+        checkExisting(existing.rows[0]);
+        if ((user.special_occasion_credits ?? 0) < 1) {
+          throw new WriteRejected(403, 'No Special Occasion credit available.');
+        }
+      } else if (!needsUsageReset(user.last_usage_reset_date) && user.max_messages_per_month != null &&
+                 user.max_messages_per_month >= 0 && (user.current_messages_this_month ?? 0) >= user.max_messages_per_month) {
+        throw new WriteRejected(403, 'Message limit reached.');
+      }
+
       let mediaUrl: string | null = null;
-      let mediaType: string | null = null;
       let moderationStatus = 'not_required';
       let moderationDetails: string | null = null;
       let originalUrl: string | null = null;
 
       if (req.file) {
-        mediaType = req.file.mimetype.startsWith('image/') ? 'image' : 'video';
         if (process.env.NODE_ENV === 'development') {
           console.log(`[Moderation] Uploading ${mediaType} with moderation:`, mediaType === 'video' ? user.moderate_videos : user.moderate_images);
         }
@@ -274,17 +325,14 @@ export const sendMessage = (req: Request, res: Response) => {
         }
       }
 
-      const singleUseOnly = req.body.singleUseOnly === 'true' || req.body.singleUseOnly === true;
-      const onetime = singleUseOnly || req.body.onetime === 'true' || req.body.onetime === true;
       const { link: shareableLink, id: linkId } = generateShareableLink();
-      const mediaSize = req.file ? req.file.size : null;
 
       const message = await persistUpload(mediaUrl, async client => {
         // A second send can finish during the upload. Re-read the shared
         // counters under the same lock that reaction initialization uses.
         const { rows: [sender] } = await client.query(
           `SELECT current_messages_this_month, max_messages_per_month, last_usage_reset_date,
-                  max_reactions_per_message FROM users WHERE id = $1 FOR UPDATE`,
+                  max_reactions_per_message, special_occasion_credits FROM users WHERE id = $1 FOR UPDATE`,
           [senderId]
         );
         if (!sender) throw new WriteRejected(404, 'Sender not found');
@@ -293,16 +341,25 @@ export const sendMessage = (req: Request, res: Response) => {
         const reset = needsUsageReset(sender.last_usage_reset_date, checkedAt);
         const current = reset ? 0 : Number(sender.current_messages_this_month ?? 0);
         const limit = sender.max_messages_per_month;
-        if (limit != null && limit >= 0 && current >= limit) {
-          throw new WriteRejected(403, 'Message limit reached for this month.');
+        if (special) {
+          const existing = await client.query(occasionLookup, [senderId, specialOccasionRequestId]);
+          checkExisting(existing.rows[0]);
+          if (!(sender.special_occasion_credits > 0)) {
+            throw new WriteRejected(403, 'No Special Occasion credit available.');
+          }
+        } else if (limit != null && limit >= 0 && current >= limit) {
+          throw new WriteRejected(403, 'Message limit reached.');
         }
 
         const { rows: [created] } = await client.query(
           `INSERT INTO messages (senderid, content, imageurl, passcode, shareablelink, mediatype, reaction_length,
-                                media_size, max_reactions_allowed, moderation_status, moderation_details, original_imageurl, single_use_only)
-           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13) RETURNING *`,
+                                media_size, max_reactions_allowed, moderation_status, moderation_details, original_imageurl,
+                                single_use_only, special_occasion_reactions_used, special_occasion_request_id)
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15) RETURNING *`,
           [senderId, content, mediaUrl, passcode || null, shareableLink, mediaType, validatedReactionLength,
-           mediaSize, sender.max_reactions_per_message ?? null, moderationStatus, moderationDetails, originalUrl, singleUseOnly]
+           mediaSize, special ? SPECIAL_OCCASION_REACTIONS : sender.max_reactions_per_message ?? null,
+           moderationStatus, moderationDetails, originalUrl, singleUseOnly,
+           special ? 0 : null, special ? specialOccasionRequestId : null]
         );
         if (!created?.id) throw new Error('Message insert returned no ID');
 
@@ -312,7 +369,11 @@ export const sendMessage = (req: Request, res: Response) => {
           [created.id, linkId, passcode || null, onetime]
         );
         if (link.rowCount !== 1) throw new Error('Message link insert failed');
-        const usage = await client.query(
+        const usage = special ? await client.query(
+          `UPDATE users SET special_occasion_credits = special_occasion_credits - 1
+           WHERE id = $1 AND special_occasion_credits > 0`,
+          [senderId]
+        ) : await client.query(
           `UPDATE users SET current_messages_this_month = $2,
              reactions_received_this_month = CASE WHEN $3 THEN 0 ELSE reactions_received_this_month END,
              last_usage_reset_date = CASE WHEN $3 THEN $4 ELSE last_usage_reset_date END
@@ -326,24 +387,14 @@ export const sendMessage = (req: Request, res: Response) => {
         return saved.rows.length > 0;
       });
 
-      res.status(201).json({
-        id: message.id,
-        senderId: message.senderid,
-        content: message.content,
-        imageUrl: message.imageurl,
-        mediaType: message.mediatype,
-        mediaSize: message.media_size,
-        shareableLink: message.shareablelink,
-        onetime,
-        singleUseOnly,
-        reactionLength: message.reaction_length,
-        maxReactionsAllowed: message.max_reactions_allowed, // Include new field in response
-        createdAt: new Date(message.createdat).toISOString(),
-        updatedAt: new Date(message.updatedat).toISOString()
-      });
+      res.status(201).json(sentMessage(message, onetime));
       return;
 
     } catch (error) {
+      if (error instanceof OccasionReplay) {
+        res.status(200).json(sentMessage(error.saved, onetime));
+        return;
+      }
       if (error instanceof WriteRejected) {
         res.status(error.status).json({ error: error.message });
         return;
@@ -393,9 +444,10 @@ export const getAllMessages = async (req: Request, res: Response): Promise<void>
 
         // Fetch messages
         const { rows: messages } = await query(
-          `SELECT id, content, imageurl, mediatype, shareablelink, passcode, single_use_only, createdat, updatedat, reaction_length, media_size, max_reactions_allowed
-           FROM messages 
-           WHERE senderid = $1 
+          `SELECT id, content, imageurl, mediatype, shareablelink, passcode, single_use_only, createdat, updatedat, reaction_length, media_size,
+                  max_reactions_allowed, special_occasion_reactions_used
+           FROM messages
+           WHERE senderid = $1
            ORDER BY createdat DESC 
            LIMIT $2 OFFSET $3`,
           [senderId, limit, offset]
@@ -431,7 +483,7 @@ export const getAllMessages = async (req: Request, res: Response): Promise<void>
     
         // Format messages with attached reactions
         const formattedMessages = messages.map(msg => {
-          const reactions_used = (reactionMap[msg.id] || []).length;
+          const reactions_used = msg.special_occasion_reactions_used ?? (reactionMap[msg.id] || []).length;
           let reactions_remaining: number | null = null;
 
           if (msg.max_reactions_allowed !== null && msg.max_reactions_allowed !== undefined) {
@@ -505,7 +557,7 @@ export const getMessageById = async (req: Request, res: Response): Promise<void>
       [id]
     );
 
-    const reactions_used = reactions.length;
+    const reactions_used = message.special_occasion_reactions_used ?? reactions.length;
     let reactions_remaining: number | null = null;
 
     if (message.max_reactions_allowed !== null && message.max_reactions_allowed !== undefined) {
@@ -1400,9 +1452,62 @@ export const deleteMessageAndReaction = async (req: Request, res: Response): Pro
   }
 };
 
+// Called after locking the message and checking for an existing session.
+// If a later insert or one-time link redemption fails, this reservation rolls back.
+async function reserveReaction(client: PoolClient, messageId: string, message: QueryResultRow) {
+  if (message.special_occasion_reactions_used != null) {
+    // A Special Occasion owns its slots even if the base plan is full or changes.
+    // Deleting a recording must not replenish the one-off allowance.
+    const usage = await client.query(
+      `UPDATE messages SET special_occasion_reactions_used = special_occasion_reactions_used + 1
+       WHERE id = $1 AND special_occasion_reactions_used < $2`,
+      [messageId, SPECIAL_OCCASION_REACTIONS]
+    );
+    return usage.rowCount === 1;
+  }
+
+  // Lock the shared monthly quota across all of this sender's messages.
+  const { rows: [sender] } = await client.query(
+    `SELECT id, max_reactions_per_month, reactions_received_this_month, last_usage_reset_date
+     FROM users WHERE id = $1 FOR UPDATE`,
+    [message.senderid]
+  );
+  if (!sender) throw new Error('Message sender not found');
+
+  const checkedAt = new Date();
+  const reset = needsUsageReset(sender.last_usage_reset_date, checkedAt);
+  const received = reset ? 0 : Number(sender.reactions_received_this_month ?? 0);
+  const monthlyLimit = sender.max_reactions_per_month;
+  if (monthlyLimit != null && monthlyLimit >= 0 && received >= monthlyLimit) {
+    return false;
+  }
+  const messageLimit = message.max_reactions_allowed;
+  if (messageLimit != null && messageLimit >= 0) {
+    const { rows: [total] } = await client.query(
+      'SELECT COUNT(*) FROM reactions WHERE messageid = $1', [messageId]
+    );
+    if (Number(total.count) >= messageLimit) return false;
+  }
+
+  const usage = await client.query(
+    `UPDATE users SET
+       reactions_received_this_month = CASE WHEN $2 THEN 1 ELSE COALESCE(reactions_received_this_month, 0) + 1 END,
+       current_messages_this_month = CASE WHEN $2 THEN 0 ELSE current_messages_this_month END,
+       last_usage_reset_date = CASE WHEN $2 THEN $3 ELSE last_usage_reset_date END
+     WHERE id = $1`,
+    [sender.id, reset, checkedAt]
+  );
+  if (usage.rowCount !== 1) throw new Error('Sender quota update failed');
+  return true;
+}
+
 export const initReaction = async (req: Request, res: Response): Promise<void> => {
   const { messageId } = req.params;
   const { sessionid, name, linkId } = req.body;
+  if (typeof messageId !== 'string' || !messageId.trim()) {
+    res.status(400).json({ error: 'Invalid message ID' });
+    return;
+  }
   if (typeof sessionid !== 'string' || !sessionid.trim()) {
     res.status(400).json({ error: 'Missing session ID' });
     return;
@@ -1416,7 +1521,8 @@ export const initReaction = async (req: Request, res: Response): Promise<void> =
     const result = await inTransaction(async client => {
       // Serialize link redemption and quota checks for this message.
       const { rows: [message] } = await client.query(
-        'SELECT senderid, max_reactions_allowed, shareablelink, single_use_only, passcode FROM messages WHERE id = $1 FOR UPDATE',
+        `SELECT senderid, max_reactions_allowed, shareablelink, single_use_only, passcode, special_occasion_reactions_used
+         FROM messages WHERE id = $1 FOR UPDATE`,
         [messageId]
       );
       if (!message) return { status: 404, body: { error: 'Message not found.' } };
@@ -1448,31 +1554,11 @@ export const initReaction = async (req: Request, res: Response): Promise<void> =
       }
       if (existing) return { status: 200, body: { reactionId: existing.id } };
 
-      // Lock the shared monthly quota across all of this sender's messages.
-      const { rows: [sender] } = await client.query(
-        `SELECT id, max_reactions_per_month, reactions_received_this_month, last_usage_reset_date
-         FROM users WHERE id = $1 FOR UPDATE`,
-        [message.senderid]
-      );
-      if (!sender) throw new Error('Message sender not found');
-
-      const checkedAt = new Date();
-      const reset = needsUsageReset(sender.last_usage_reset_date, checkedAt);
-      const received = reset ? 0 : Number(sender.reactions_received_this_month ?? 0);
-      const limitReached = {
-        status: 403,
-        body: { error: 'This user can no longer receive reaction at this time (limit reached).' }
-      };
-      const monthlyLimit = sender.max_reactions_per_month;
-      if (monthlyLimit != null && monthlyLimit >= 0 && received >= monthlyLimit) {
-        return limitReached;
-      }
-      const messageLimit = message.max_reactions_allowed;
-      if (messageLimit != null && messageLimit >= 0) {
-        const { rows: [total] } = await client.query(
-          'SELECT COUNT(*) FROM reactions WHERE messageid = $1', [messageId]
-        );
-        if (Number(total.count) >= messageLimit) return limitReached;
+      if (!(await reserveReaction(client, messageId, message))) {
+        return {
+          status: 403,
+          body: { error: 'This user can no longer receive reactions at this time (limit reached).' }
+        };
       }
 
       const { rows: [reaction] } = await client.query(
@@ -1481,16 +1567,6 @@ export const initReaction = async (req: Request, res: Response): Promise<void> =
         name ? [messageId, sessionid, name] : [messageId, sessionid]
       );
       if (!reaction?.id) throw new Error('Reaction insert returned no ID');
-
-      const usage = await client.query(
-        `UPDATE users SET
-           reactions_received_this_month = CASE WHEN $2 THEN 1 ELSE COALESCE(reactions_received_this_month, 0) + 1 END,
-           current_messages_this_month = CASE WHEN $2 THEN 0 ELSE current_messages_this_month END,
-           last_usage_reset_date = CASE WHEN $2 THEN $3 ELSE last_usage_reset_date END
-         WHERE id = $1`,
-        [sender.id, reset, checkedAt]
-      );
-      if (usage.rowCount !== 1) throw new Error('Sender quota update failed');
 
       if (link?.onetime) {
         const used = await client.query(

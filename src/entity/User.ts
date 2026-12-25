@@ -1,3 +1,5 @@
+import { planDetails, type PlanId } from '../plans';
+
 export interface AppUser { // Renamed from User to AppUser
   id: string;            // UUID string
   google_id?: string;
@@ -9,6 +11,8 @@ export interface AppUser { // Renamed from User to AppUser
   blocked: boolean;
   created_at: Date;
   updated_at: Date;
+  plan_id?: PlanId;
+  special_occasion_credits?: number;
   max_messages_per_month?: number;
   max_reactions_per_month?: number;
   current_messages_this_month?: number;
@@ -17,4 +21,22 @@ export interface AppUser { // Renamed from User to AppUser
   max_reactions_per_message?: number;
   moderate_images?: boolean;
   moderate_videos?: boolean;
+}
+
+export function accountDetails(user: AppUser) {
+  return {
+    id: user.id,
+    name: user.name,
+    email: user.email,
+    picture: user.picture,
+    googleId: user.google_id,
+    lastLogin: user.last_login ? new Date(user.last_login).toISOString() : null,
+    role: user.role,
+    createdAt: user.created_at ? new Date(user.created_at).toISOString() : null,
+    updatedAt: user.updated_at ? new Date(user.updated_at).toISOString() : null,
+    blocked: user.blocked,
+    ...planDetails(user),
+    moderateImages: user.moderate_images ?? false,
+    moderateVideos: user.moderate_videos ?? false
+  };
 }

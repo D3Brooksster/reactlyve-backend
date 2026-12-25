@@ -12,7 +12,7 @@ This is the backend service for the Reactlyve application, providing API endpoin
 *   **User Management:**
     *   User roles: `user`, `admin`, `guest`.
     *   Users can view their profile and delete their own account.
-    *   Users can update profile settings such as `lastUsageResetDate`.
+    *   Users can update their image and video moderation preferences. Only admins can edit limits or reset dates.
 *   **Messaging System:**
     *   Send text messages.
     *   Upload and send image and video messages (stored on Cloudinary).
@@ -23,7 +23,7 @@ This is the backend service for the Reactlyve application, providing API endpoin
     *   View all registered users.
     *   Update user roles.
     *   Remove users from the system.
-    *   Set user message and reaction limits.
+    *   Assign plans, grant Special Occasion credits and customise message and reaction limits.
     *   View detailed user information.
 *   **Automated Jobs:**
     *   Daily cleanup of inactive user accounts (and their associated data, including Cloudinary assets) after 12 months of inactivity.
@@ -190,6 +190,23 @@ The API provides several route groups for different functionalities:
 *   **`/api/webhooks`**: Endpoints for third-party callbacks, currently handling Cloudinary moderation results.
 
 For detailed information on specific endpoints, request/response formats, and parameters, please refer to the route definitions in `src/routes/` and the corresponding controller logic in `src/controllers/`.
+
+## Account plans
+
+An administrator can assign a plan in the admin portal or send an authenticated `PUT /api/admin/users/:userId/plan`. Assigning a plan is manual and never charges the account. A plan is independent of the guest, user or admin role.
+
+| Request body | Messages | Reactions | Per new message |
+| --- | --- | --- | --- |
+| `{"plan":"free"}` | 3 total | 9 total | 3 |
+| `{"plan":"plus"}` | 10 per calendar month | 30 per calendar month | 5 |
+| `{"plan":"creator"}` | 40 per calendar month | 150 per calendar month | 20 |
+| `{"plan":"special-occasion","expectedCredits":0}` | 1 extra | 10 for that message | 10 |
+
+Free is the default for new signups. Changing the base plan preserves current usage until a monthly period rolls over. It leaves existing message caps, roles and separate credits intact. Editing account limits or the reset date via `PUT /api/admin/users/:userId/limits` marks the base plan as `custom`. Setting a custom per-message limit also updates existing ordinary messages. Changing moderation settings alone leaves the plan unchanged.
+
+The admin user list, user details and `GET /api/profile/me` expose `planId` and `specialOccasionCredits`. Assignment returns the updated account in `{ "user": ... }`. To grant one extra credit, use the account's current `specialOccasionCredits` as `expectedCredits`. If another operation changed the balance, the API returns HTTP 409. Refresh the account and confirm the grant is still needed before trying again.
+
+A sender can spend one credit by including `useSpecialOccasion=true` and a new UUID v4 in `specialOccasionRequestId` when creating a message. Reuse that same ID if the request needs retrying. This message and its reactions have separate limits, independent of the sender's normal allowance.
 
 ## Scheduled Tasks
 

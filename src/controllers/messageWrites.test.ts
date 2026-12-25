@@ -53,12 +53,14 @@ function send(req = request()) {
 }
 
 describe('message sends', () => {
-  function setup(fail = '', account = sender) {
-    tx.mockImplementation(async (sql: string) => {
+  function setup(fail = '', account: object = sender, existing?: object) {
+    tx.mockImplementation(async (sql: string, args: unknown[]) => {
       if (fail && sql.includes(fail)) throw new Error('database failure');
       if (sql.includes('FROM users')) return rows(account);
+      if (sql.includes('FROM messages')) return existing ? rows(existing) : rows();
       if (sql.includes('INSERT INTO messages')) return rows({
-        id: 'm', createdat: new Date(), updatedat: new Date(), shareablelink: 'url'
+        id: 'm', createdat: new Date(), updatedat: new Date(), shareablelink: 'url',
+        max_reactions_allowed: args[8], single_use_only: args[12], special_occasion_reactions_used: args[13]
       });
       return written;
     });
@@ -106,6 +108,98 @@ describe('message sends', () => {
     expect(tx).toHaveBeenLastCalledWith('COMMIT');
     expect(remove).not.toHaveBeenCalled();
   });
+
+  const key = '47866522-acbf-4dda-817f-371e164d6660';
+  const full = { ...sender, current_messages_this_month: 1, special_occasion_credits: 1 };
+  function occasionRequest() {
+    const req = request();
+    Object.assign(req.user!, full, { role: 'guest' });
+    req.body = { content: 'test', useSpecialOccasion: 'true', specialOccasionRequestId: key, singleUseOnly: 'true' };
+    return req;
+  }
+  const saved = {
+    id: 'saved', content: 'test', passcode: null, original_onetime: true, single_use_only: true,
+    media_size: 5, mediatype: 'video', reaction_length: 15, special_occasion_reactions_used: 0,
+    max_reactions_allowed: 10, shareablelink: 'https://example.org/m/abc', updatedat: new Date(), createdat: new Date()
+  };
+
+  it('sends a one-off surprise after exhausting the base plan and debits only the credit', async () => {
+    setup('', full);
+    read.mockResolvedValueOnce(rows());
+    const res = await send(occasionRequest());
+    expect(res.status).toHaveBeenCalledWith(201);
+    expect(res.json).toHaveBeenCalledWith(expect.objectContaining({ specialOccasion: true, maxReactionsAllowed: 10 }));
+    expect(tx.mock.calls.find(([sql]) => sql.includes('INSERT INTO messages'))?.[1].slice(13)).toEqual([0, key]);
+    expect(tx).toHaveBeenCalledWith(expect.stringContaining('special_occasion_credits - 1'), ['u']);
+    expect(tx.mock.calls.some(([sql]) => sql.includes('SET current_messages_this_month'))).toBe(false);
+    expect(tx).toHaveBeenLastCalledWith('COMMIT');
+  });
+
+  it('never spends a credit implicitly and ignores user-supplied quotas', async () => {
+    setup('', { ...sender, special_occasion_credits: 1, max_reactions_per_message: 5 });
+    const req = request();
+    req.body.max_reactions_allowed = 99;
+    req.body.special_occasion_reactions_used = 0;
+    const res = await send(req);
+    expect(res.status).toHaveBeenCalledWith(201);
+    expect(res.json).toHaveBeenCalledWith(expect.objectContaining({ specialOccasion: false, maxReactionsAllowed: 5 }));
+    expect(tx.mock.calls.some(([sql]) => sql.includes('SET special_occasion_credits'))).toBe(false);
+  });
+
+  it('requires a stable key before uploading a one-off surprise', async () => {
+    const req = occasionRequest();
+    delete req.body.specialOccasionRequestId;
+    expect((await send(req)).status).toHaveBeenCalledWith(400);
+    expect(upload).not.toHaveBeenCalled();
+  });
+
+  it('denies overlapping sends after another request spent the final credit', async () => {
+    setup('', { ...sender, special_occasion_credits: 0 });
+    read.mockResolvedValueOnce(rows());
+    expect((await send(occasionRequest())).status).toHaveBeenCalledWith(403);
+    expect(tx.mock.calls.some(([sql]) => sql.includes('INSERT INTO messages'))).toBe(false);
+    expect(tx).toHaveBeenLastCalledWith('ROLLBACK');
+    expect(remove).toHaveBeenCalledWith(video);
+  });
+
+  it('rolls back a special send when the credit write fails', async () => {
+    setup('UPDATE users', full);
+    read.mockResolvedValueOnce(rows());
+    expect((await send(occasionRequest())).status).toHaveBeenCalledWith(500);
+    expect(tx).toHaveBeenLastCalledWith('ROLLBACK');
+    expect(remove).toHaveBeenCalledWith(video);
+  });
+
+  it('returns the first link on retry after the credit was spent without uploading again', async () => {
+    read.mockResolvedValueOnce(rows(saved));
+    const req = occasionRequest();
+    Object.assign(req.user!, { special_occasion_credits: 0 });
+    const res = await send(req);
+    expect(read).toHaveBeenCalledWith(expect.stringContaining('m.senderid = $1 AND m.special_occasion_request_id = $2'), ['u', key]);
+    expect(res.status).toHaveBeenCalledWith(200);
+    expect(res.json).toHaveBeenCalledWith(expect.objectContaining({ id: saved.id, shareableLink: saved.shareablelink }));
+    expect(upload).not.toHaveBeenCalled();
+    expect(tx).not.toHaveBeenCalled();
+  });
+
+  it('cleans up a concurrent duplicate upload and returns the original without issuing new links', async () => {
+    read.mockResolvedValueOnce(rows());
+    setup('', { ...full, special_occasion_credits: 0 }, saved);
+    const res = await send(occasionRequest());
+    expect(res.status).toHaveBeenCalledWith(200);
+    expect(res.json).toHaveBeenCalledWith(expect.objectContaining({ id: saved.id }));
+    expect(tx.mock.calls.some(([sql]) => sql.includes('INSERT INTO'))).toBe(false);
+    expect(tx).toHaveBeenLastCalledWith('ROLLBACK');
+    expect(remove).toHaveBeenCalledWith(video);
+  });
+
+  it.each([{ shareablelink: 'revoked:abc' }, { original_viewed: true }, { content: 'different' }])(
+    'refuses a changed or revoked one-off request %j', async changes => {
+      read.mockResolvedValueOnce(rows({ ...saved, ...changes }));
+      expect((await send(occasionRequest())).status).toHaveBeenCalledWith(409);
+      expect(upload).not.toHaveBeenCalled();
+    }
+  );
 
   it('reconciles an acknowledged insert followed by a lost commit response', async () => {
     setup('COMMIT');

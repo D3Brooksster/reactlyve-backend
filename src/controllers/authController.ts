@@ -1,5 +1,6 @@
 import { Request, Response } from 'express';
 import jwt from 'jsonwebtoken';
+import { planDetails } from '../plans';
 import { AppUser } from '../entity/User'; // Changed User to AppUser
 
 export const generateToken = (user: AppUser):string => { // Changed User to AppUser
@@ -60,6 +61,7 @@ export const getCurrentUser = (req: Request, res: Response) => {
       email: user.email,
       picture: user.picture,
       role: user.role,
+      ...planDetails(user),
       blocked: user.blocked,
       googleId: user.google_id,
       createdAt: user.created_at ? new Date(user.created_at).toISOString() : null,

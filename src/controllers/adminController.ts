@@ -1,38 +1,82 @@
 import { Request, Response } from 'express';
 import { query } from '../config/database.config';
-import { AppUser } from '../entity/User'; // Changed User to AppUser
+import { accountDetails, AppUser } from '../entity/User';
+import { BASE_PLANS, FIXED_RESET_DATE, monthStart } from '../plans';
 import { extractPublicIdAndResourceType } from '../utils/cloudinaryUtils';
 
 import { deleteAccount } from '../utils/deleteAccount';
 import { log } from "../utils/logger";
 // AuthenticatedRequest interface removed, relying on global Express.Request augmentation
 
+const accountColumns = `
+  id, google_id, email, name, picture, role, blocked, created_at, updated_at, last_login,
+  plan_id, special_occasion_credits, max_messages_per_month, current_messages_this_month,
+  max_reactions_per_month, reactions_received_this_month, last_usage_reset_date,
+  max_reactions_per_message, moderate_images, moderate_videos`;
+
 export const getAllUsers = async (req: Request, res: Response): Promise<void> => {
   try {
-    const { rows: users } = await query(
-      'SELECT id, google_id, email, name, picture, role, blocked, created_at, updated_at, last_login, moderate_images, moderate_videos FROM users ORDER BY created_at DESC',
-      []
-    );
-    const formattedUsers = users.map(user => ({
-      id: user.id,
-      googleId: user.google_id,
-      email: user.email,
-      name: user.name,
-      picture: user.picture,
-      role: user.role,
-      blocked: user.blocked,
-      createdAt: user.created_at,
-      updatedAt: user.updated_at,
-      lastLogin: user.last_login,
-      moderateImages: user.moderate_images ?? false,
-      moderateVideos: user.moderate_videos ?? false,
-    }));
-    res.json(formattedUsers);
-    return;
+    const { rows } = await query(`SELECT ${accountColumns} FROM users ORDER BY created_at DESC`);
+    res.json(rows.map(accountDetails));
   } catch (error) {
     console.error('Error fetching all users:', error);
     res.status(500).json({ error: 'Failed to fetch users.' });
+  }
+};
+
+export const setUserPlan = async (req: Request, res: Response): Promise<void> => {
+  const { userId } = req.params;
+  const { plan, expectedCredits } = req.body ?? {};
+  const grant = plan === 'special-occasion';
+  const keys = Object.keys(req.body ?? {});
+  if (typeof plan !== 'string' || (grant
+    ? keys.length !== 2 || !Number.isInteger(expectedCredits) || expectedCredits < 0 || expectedCredits >= 2147483647
+    : keys.length !== 1 || !Object.prototype.hasOwnProperty.call(BASE_PLANS, plan)
+  )) {
+    res.status(400).json({ error: 'Provide a valid plan and the current credit balance for a one-off grant.' });
     return;
+  }
+
+  try {
+    if (grant) {
+      // Match the displayed balance to prevent simultaneous clicks granting two credits.
+      const { rows } = await query(
+        `UPDATE users
+         SET special_occasion_credits = special_occasion_credits + 1, updated_at = NOW()
+         WHERE id = $1 AND special_occasion_credits = $2 RETURNING ${accountColumns}`,
+        [userId, expectedCredits]
+      );
+      if (!rows.length) {
+        const found = await query('SELECT id FROM users WHERE id = $1', [userId]);
+        if (!found.rows.length) res.status(404).json({ error: 'User not found.' });
+        else res.status(409).json({ error: 'Credit balance has changed. Refresh before granting a credit.' });
+        return;
+      }
+      res.json({ user: accountDetails(rows[0]) });
+      return;
+    }
+
+    const limits = BASE_PLANS[plan as keyof typeof BASE_PLANS];
+    const now = new Date();
+    // Preserve in-period usage, role, separate credits and caps on existing messages.
+    const { rows } = await query(
+      `UPDATE users SET plan_id = $2,
+         max_messages_per_month = $3, max_reactions_per_month = $4, max_reactions_per_message = $5,
+         current_messages_this_month = CASE WHEN last_usage_reset_date >= $6 THEN current_messages_this_month ELSE 0 END,
+         reactions_received_this_month = CASE WHEN last_usage_reset_date >= $6 THEN reactions_received_this_month ELSE 0 END,
+         last_usage_reset_date = $7, updated_at = NOW()
+       WHERE id = $1 RETURNING ${accountColumns}`,
+      [userId, plan, limits.messages, limits.reactions, limits.perMessage, monthStart(now),
+       plan === 'free' ? FIXED_RESET_DATE : now]
+    );
+    if (!rows.length) {
+      res.status(404).json({ error: 'User not found.' });
+      return;
+    }
+    res.json({ user: accountDetails(rows[0]) });
+  } catch (error) {
+    console.error('Error assigning a plan:', error);
+    res.status(500).json({ error: 'Failed to assign plan.' });
   }
 };
 
@@ -59,7 +103,7 @@ export const updateUserRole = async (req: Request, res: Response): Promise<void>
 
   try {
     const { rows: updatedUsers, rowCount } = await query(
-      'UPDATE users SET role = $1, updated_at = NOW() WHERE id = $2 RETURNING id, email, name, role, last_login, blocked, created_at, updated_at',
+      `UPDATE users SET role = $1, updated_at = NOW() WHERE id = $2 RETURNING ${accountColumns}`,
       [newRole, userId]
     );
 
@@ -67,20 +111,7 @@ export const updateUserRole = async (req: Request, res: Response): Promise<void>
       res.status(404).json({ error: 'User not found.' });
       return;
     }
-    const updatedUser = updatedUsers[0];
-    const formattedUser = {
-      id: updatedUser.id,
-      googleId: updatedUser.google_id, // Assuming google_id might be returned, though not in SELECT
-      email: updatedUser.email,
-      name: updatedUser.name,
-      picture: updatedUser.picture, // Assuming picture might be returned
-      role: updatedUser.role,
-      blocked: updatedUser.blocked,
-      createdAt: updatedUser.created_at,
-      updatedAt: updatedUser.updated_at,
-      lastLogin: updatedUser.last_login,
-    };
-    res.json(formattedUser);
+    res.json(accountDetails(updatedUsers[0]));
     return;
   } catch (error) {
     console.error('Error updating role for user %s:', userId, error);
@@ -211,6 +242,10 @@ export const setUserLimits = async (req: Request, res: Response): Promise<void> 
       return;
     }
 
+    if ([max_messages_per_month, max_reactions_per_month, max_reactions_per_message, last_usage_reset_date]
+      .some(value => value !== undefined)) {
+      fieldsToUpdate.push("plan_id = 'custom'");
+    }
     fieldsToUpdate.push(`updated_at = NOW()`); // Also update the updated_at timestamp
 
     values.push(userId);
@@ -235,7 +270,7 @@ export const setUserLimits = async (req: Request, res: Response): Promise<void> 
     }
 
     if (Object.prototype.hasOwnProperty.call(req.body, 'max_reactions_per_message')) {
-      await query('UPDATE messages SET max_reactions_allowed = $1 WHERE senderid = $2', [req.body.max_reactions_per_message, userId]);
+      await query('UPDATE messages SET max_reactions_allowed = $1 WHERE senderid = $2 AND special_occasion_reactions_used IS NULL', [req.body.max_reactions_per_message, userId]);
     }
 
     res.status(200).json({ message: 'User limits updated successfully.', user: updatedUser });
@@ -250,16 +285,7 @@ export const setUserLimits = async (req: Request, res: Response): Promise<void> 
 export const getUserDetails = async (req: Request, res: Response): Promise<void> => {
   const { userId } = req.params;
   try {
-    // Fetch all relevant fields, including the new and modified ones
-    const selectQuery = `
-      SELECT
-        id, google_id, email, name, picture, role, blocked, created_at, updated_at, last_login,
-        max_messages_per_month, current_messages_this_month,
-        max_reactions_per_month, reactions_received_this_month,
-        last_usage_reset_date, max_reactions_per_message,
-        moderate_images, moderate_videos
-      FROM users
-      WHERE id = $1`;
+    const selectQuery = `SELECT ${accountColumns} FROM users WHERE id = $1`;
     const { rows } = await query(selectQuery, [userId]);
 
     if (rows.length === 0) {
@@ -267,36 +293,7 @@ export const getUserDetails = async (req: Request, res: Response): Promise<void>
       return;
     }
 
-    const user = rows[0] as AppUser; // Still cast, but now we are more explicit about selection
-
-    // Construct the response object explicitly
-    res.status(200).json({
-      id: user.id,
-      googleId: user.google_id,
-      email: user.email,
-      name: user.name,
-      picture: user.picture,
-      role: user.role,
-      blocked: user.blocked,
-      createdAt: user.created_at ? new Date(user.created_at).toISOString() : null,
-      updatedAt: user.updated_at ? new Date(user.updated_at).toISOString() : null,
-      lastLogin: user.last_login ? new Date(user.last_login).toISOString() : null,
-
-      maxMessagesPerMonth: user.max_messages_per_month ?? null,
-      currentMessagesThisMonth: user.current_messages_this_month ?? 0,
-
-      // max_reactions_per_month now refers to the limit on reactions a user's messages can receive
-      maxReactionsPerMonth: user.max_reactions_per_month ?? null,
-      // reactions_received_this_month is the new counter for reactions received by user's messages
-      reactionsReceivedThisMonth: user.reactions_received_this_month ?? 0,
-
-      // max_reactions_per_message is the limit on reactions per message for messages created by this user
-      maxReactionsPerMessage: user.max_reactions_per_message ?? null,
-
-      lastUsageResetDate: user.last_usage_reset_date ? new Date(user.last_usage_reset_date).toISOString() : null,
-      moderateImages: user.moderate_images ?? false,
-      moderateVideos: user.moderate_videos ?? false
-    });
+    res.status(200).json(accountDetails(rows[0]));
     return;
   } catch (error) {
     console.error('Error getting user details:', error);

@@ -4,9 +4,11 @@ import {
   getAllUsers,
   updateUserRole,
   removeUser,
-  setUserLimits, // Added import
-  getUserDetails // Added import
-  , getModerationSummary, getUserPendingModeration
+  setUserLimits,
+  setUserPlan,
+  getUserDetails,
+  getModerationSummary,
+  getUserPendingModeration
 } from '../controllers/adminController';
 import {
   requireAuth,
@@ -29,6 +31,8 @@ router.put('/users/:userId/role', requireAuth, requireAdminRole, updateUserRole)
 // @desc    Remove user (admin)
 // @access  Private (Admin)
 router.delete('/users/:userId', requireAuth, requireAdminRole, removeUser);
+
+router.put('/users/:userId/plan', requireAuth, requireAdminRole, setUserPlan);
 
 // @route   PUT /api/admin/users/:userId/limits
 // @desc    Set user message/reaction limits (admin)

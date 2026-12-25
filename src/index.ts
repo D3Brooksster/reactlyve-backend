@@ -91,14 +91,18 @@ function onListening() {
   log('Inactive account cleanup job scheduled to run daily at midnight UTC.');
 }
 
-// The deployment must be able to record a redemption before it accepts traffic.
-const migrations = ['202612241200_link_redemption.sql', '202612241500_first_reaction.sql'];
+// Prepare the schema before accepting traffic, including on first deploy.
+const migrations = [
+  '202612241200_link_redemption.sql',
+  '202612241500_first_reaction.sql',
+  '202612251500_account_plans.sql',
+];
 const prepareMessages = migrations.map(file => readFileSync(join(__dirname, '../migrations', file), 'utf8'));
 pool.query(prepareMessages.join('\n')).then(() => {
   const server = app.listen(PORT, onListening);
   server.setTimeout(300000);
 }).catch(async error => {
-  console.error('Failed to prepare message link redemptions', error);
+  console.error('Failed to prepare the application schema', error);
   process.exitCode = 1;
   await pool.end();
 });
