@@ -4,8 +4,8 @@
   "description": "",
   "main": "index.js",
   "scripts": {
-    "dev": "NODE_ENV=development ts-node-dev --files src/index.ts",
-    "build": "tsc && mkdir -p ./dist/utils && cp ./src/utils/cloudinaryUtils.js ./dist/utils/ && cp ./src/utils/cloudinaryUtils.d.ts ./dist/utils/ && cp ./package.json ./dist",
+    "dev": "NODE_ENV=development tsx watch src/index.ts",
+    "build": "tsc && node scripts/copy-build-assets.cjs",
     "start": "node dist/index.js",
     "test": "jest"
   },
@@ -13,33 +13,50 @@
   "author": "",
   "license": "ISC",
   "dependencies": {
-    "@types/jsonwebtoken": "^9.0.10",
-    "@types/passport": "^1.0.17",
-    "@types/passport-google-oauth20": "^2.0.16",
-    "cloudinary": "^2.7.0",
+    "cloudinary": "^2.12.0",
     "cookie-parser": "^1.4.7",
-    "cors": "^2.8.5",
-    "dotenv": "^16.5.0",
-    "express": "^5.1.0",
-    "jsonwebtoken": "^9.0.2",
-    "multer": "^2.0.1",
-    "node-cron": "^4.1.1",
+    "cors": "^2.8.6",
+    "dotenv": "^16.6.1",
+    "express": "^5.3.0",
+    "jsonwebtoken": "^9.0.3",
+    "multer": "^2.5.0",
+    "node-cron": "^4.6.0",
     "passport": "^0.7.0",
     "passport-google-oauth20": "^2.0.0",
-    "pg": "^8.16.2",
-    "uuid": "^11.1.0"
+    "pg": "^8.23.1"
   },
   "devDependencies": {
-    "@types/cookie-parser": "^1.4.9",
+    "@types/cookie-parser": "^1.4.10",
     "@types/cors": "^2.8.19",
-    "@types/express": "^5.0.3",
+    "@types/express": "^5.0.6",
     "@types/jest": "^30.0.0",
-    "@types/multer": "^1.4.13",
-    "@types/node": "^24.0.3",
-    "@types/pg": "^8.15.4",
-    "jest": "^30.0.2",
-    "ts-jest": "^29.4.0",
-    "ts-node-dev": "^2.0.0",
-    "typescript": "^5.8.3"
+    "@types/jsonwebtoken": "^9.0.10",
+    "@types/multer": "^2.3.0",
+    "@types/node": "^22.20.8",
+    "@types/passport": "^1.0.17",
+    "@types/passport-google-oauth20": "^2.0.17",
+    "@types/pg": "^8.23.1",
+    "jest": "^30.5.2",
+    "ts-jest": "^29.4.15",
+    "tsx": "^4.23.16",
+    "typescript": "^5.9.3"
+  },
+  "engines": {
+    "node": "22.24.0"
+  },
+  "overrides": {
+    "@jest/reporters@30": {
+      "glob": "14.0.9"
+    },
+    "jest-config@30": {
+      "glob": "14.0.9"
+    },
+    "jest-runtime@30": {
+      "glob": "14.0.9"
+    },
+    "test-exclude@7": {
+      "glob": "14.0.9",
+      "minimatch": "11.0.23"
+    }
   }
 }

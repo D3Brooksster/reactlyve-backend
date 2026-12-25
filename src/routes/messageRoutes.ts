@@ -8,7 +8,6 @@ import {
   getAllMessages,
   updateMessage, // Added import for updateMessage
   verifyMessagePasscode,
-  recordReaction,
   deleteMessageAndReaction,
   recordTextReply,
   recordMediaReply,
@@ -70,7 +69,7 @@ const replyUpload = multer({
 
 router.post('/messages/send', requireAuth, sendMessage);
 router.get('/messages', requireAuth, getAllMessages);
-router.get('/messages/:id', getMessageById);
+router.get('/messages/:id', requireAuth, getMessageById);
 router.put('/messages/:id', requireAuth, updateMessage); // Added PUT route for updating messages
 router.get('/messages/view/:linkId', getMessageByShareableLink);
 router.post('/messages/:id/verify-passcode', verifyMessagePasscode);
@@ -79,15 +78,14 @@ router.get('/messages/:id/links', requireAuth, getMessageLinks);
 router.delete('/messages/links/:linkId', requireAuth, deleteMessageLink);
 router.post('/reactions/init/:messageId', initReaction);
 router.put('/reactions/:reactionId/video', upload.single('video'), uploadReactionVideo);
-router.post('/reactions/:id', upload.single('video'), recordReaction);
-router.get('/reactions/message/:messageId', getReactionsByMessageId);
+router.get('/reactions/message/:messageId', requireAuth, getReactionsByMessageId);
 router.post('/reactions/:id/reply', recordTextReply);
 router.post('/reactions/:id/reply/media', replyUpload.single('media'), recordMediaReply);
-router.delete('/messages/:id/delete', deleteMessageAndReaction);
-router.get('/reactions/:id', getReactionById);
+router.delete('/messages/:id/delete', requireAuth, deleteMessageAndReaction);
+router.get('/reactions/:id', requireAuth, getReactionById);
 router.delete('/reactions/:reactionId/delete', requireAuth, deleteReactionById);
 router.delete('/messages/:messageId/reactions/delete', requireAuth, deleteAllReactionsForMessage);
-router.post('/messages/:id/manual-review', submitMessageForManualReview);
-router.post('/reactions/:id/manual-review', submitReactionForManualReview);
+router.post('/messages/:id/manual-review', requireAuth, submitMessageForManualReview);
+router.post('/reactions/:id/manual-review', requireAuth, submitReactionForManualReview);
 
 export default router;

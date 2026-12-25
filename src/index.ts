@@ -1,9 +1,11 @@
 import "dotenv/config";
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
 import express, { NextFunction, Request, Response } from "express";
 import cors from "cors";
 import cookieParser from "cookie-parser";
-import { Pool } from 'pg';
-import { dbConfig } from './config/database.config';
+import { startMediaCleanup } from './jobs/mediaCleanup';
+import pool from './config/database.config';
 import passport from './config/passport';
 import authRoutes from './routes/authRoutes';
 import messageRoutes from './routes/messageRoutes';
@@ -51,17 +53,6 @@ app.use((req, res, next) => {
   next();
 });
 
-// Create a connection pool
-const pool = new Pool(dbConfig);
-
-// Test the connection
-pool.query('SELECT NOW()', (err, res) => {
-  if (err) {
-    console.error('Database connection error:', err.stack);
-  } else {
-    log('Connected to database:', res.rows[0]);
-  }
-});
 app.use('/api/auth', authRoutes);
 app.use('/api', messageRoutes); // Assuming this is for general messages, e.g. /api/messages
 app.use('/api/profile', userProfileRoutes);
@@ -76,12 +67,14 @@ app.get(
 );
 
 const PORT = parseInt(process.env.PORT || '3000', 10);
-const server = app.listen(PORT, async () => {
+function onListening() {
   log(`Server listening on port ${PORT} in ${process.env.NODE_ENV}`);
 
   if (process.env.NODE_ENV === 'development') {
     log('Cloudinary notification URL (if any):', process.env.CLOUDINARY_NOTIFICATION_URL || 'using account webhook');
   }
+
+  startMediaCleanup();
 
   // Schedule the inactive account cleanup job
   cron.schedule('0 0 * * *', async () => {
@@ -96,5 +89,16 @@ const server = app.listen(PORT, async () => {
     timezone: "UTC" // Explicitly setting UTC, can be adjusted as needed
   });
   log('Inactive account cleanup job scheduled to run daily at midnight UTC.');
+}
+
+// The deployment must be able to record a redemption before it accepts traffic.
+const migrations = ['202612241200_link_redemption.sql', '202612241500_first_reaction.sql'];
+const prepareMessages = migrations.map(file => readFileSync(join(__dirname, '../migrations', file), 'utf8'));
+pool.query(prepareMessages.join('\n')).then(() => {
+  const server = app.listen(PORT, onListening);
+  server.setTimeout(300000);
+}).catch(async error => {
+  console.error('Failed to prepare message link redemptions', error);
+  process.exitCode = 1;
+  await pool.end();
 });
-server.setTimeout(300000); // 300,000 milliseconds = 5 minutes
