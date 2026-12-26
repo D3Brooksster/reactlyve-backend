@@ -55,6 +55,7 @@ jest.mock('express', () => {
   return {
     __esModule: true,
     default: mockExpress,
+    raw: actual.raw,
     Router: actual.Router,
   };
 });
