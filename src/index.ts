@@ -28,6 +28,15 @@ if (process.env.NODE_ENV !== 'development') {
 const app = express();
 app.set('trust proxy', 2);
 
+// Keep personalised responses, errors and single-use links out of shared caches.
+app.use('/api', (_req, res, next) => {
+  res.set('Cache-Control', 'private, no-store');
+  res.set('X-Robots-Tag', 'noindex, noarchive');
+  next();
+});
+
+// Cloudinary signs the exact request bytes, so its route must run before express.json().
+app.use('/api/webhooks', webhookRoutes);
 app.use(express.json());
 app.use(cookieParser());
 
@@ -37,6 +46,7 @@ app.use(
   cors({
     origin: true,
     credentials: true,
+    exposedHeaders: ['Retry-After'],
   })
 );
 
@@ -59,7 +69,6 @@ app.get('/api/policies/:kind', getPolicy);
 app.use('/api', messageRoutes); // Assuming this is for general messages, e.g. /api/messages
 app.use('/api/profile', userProfileRoutes);
 app.use('/api/admin', adminRoutes);
-app.use('/api/webhooks', webhookRoutes);
 
 app.get(
   "/",

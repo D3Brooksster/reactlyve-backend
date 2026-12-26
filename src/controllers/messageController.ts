@@ -6,6 +6,7 @@ import multer from 'multer';
 import { v2 as cloudinary } from 'cloudinary';
 import { query } from '../config/database.config';
 import { inTransaction } from '../utils/transaction';
+import { checkMessagePasscode } from '../utils/passcodeAttempts';
 import crypto from 'crypto';
 import "dotenv/config";
 import { AppUser } from '../entity/User'; // Changed User to AppUser
@@ -1122,6 +1123,13 @@ export const getMessageByShareableLink = async (req: Request, res: Response): Pr
   }
 };
 
+function sendPasscodeResult(res: Response, result: { status: number; body: object }) {
+  if ('retryAfterSeconds' in result.body && typeof result.body.retryAfterSeconds === 'number') {
+    res.setHeader('Retry-After', result.body.retryAfterSeconds);
+  }
+  res.status(result.status).json(result.body);
+}
+
 export const verifyMessagePasscode = async (req: Request, res: Response): Promise<void> => {
   try {
     const { id } = req.params;
@@ -1129,8 +1137,6 @@ export const verifyMessagePasscode = async (req: Request, res: Response): Promis
       res.status(400).json({ error: 'Invalid link ID' });
       return;
     }
-    const { passcode } = req.body;
-
     const { rows } = await query(
       `SELECT m.*, ml.id as link_id, ml.onetime, ml.viewed
        FROM message_links ml
@@ -1156,8 +1162,9 @@ export const verifyMessagePasscode = async (req: Request, res: Response): Promis
       res.status(410).json({ error: 'Link expired' });
       return;
     }
-    if (!message.passcode || message.passcode !== passcode) {
-      res.status(403).json({ error: 'Invalid passcode', verified: false });
+    const rejection = checkMessagePasscode(req, message.id, message.passcode);
+    if (rejection) {
+      sendPasscodeResult(res, rejection);
       return;
     }
 
@@ -1521,7 +1528,7 @@ export const initReaction = async (req: Request, res: Response): Promise<void> =
     const result = await inTransaction(async client => {
       // Serialize link redemption and quota checks for this message.
       const { rows: [message] } = await client.query(
-        `SELECT senderid, max_reactions_allowed, shareablelink, single_use_only, passcode, special_occasion_reactions_used
+        `SELECT senderid, max_reactions_allowed, shareablelink, single_use_only, passcode, special_occasion_reactions_used, id
          FROM messages WHERE id = $1 FOR UPDATE`,
         [messageId]
       );
@@ -1536,8 +1543,9 @@ export const initReaction = async (req: Request, res: Response): Promise<void> =
       if ((!link && !legacy) || (message.single_use_only && !link?.onetime)) {
         return { status: 404, body: { error: 'Link not found' } };
       }
-      if (message.passcode && message.passcode !== req.body.passcode) {
-        return { status: 403, body: { error: 'Invalid passcode' } };
+      if (message.passcode) {
+        const rejection = checkMessagePasscode(req, message.id, message.passcode);
+        if (rejection) return rejection;
       }
 
       // A lost acknowledgement must not cost another use or another quota slot.
@@ -1579,7 +1587,7 @@ export const initReaction = async (req: Request, res: Response): Promise<void> =
       return { status: 201, body: { reactionId: reaction.id } };
     });
 
-    res.status(result.status).json(result.body);
+    sendPasscodeResult(res, result);
   } catch (error) {
     console.error('Error initializing reaction:', error);
     res.status(500).json({ error: 'Failed to initialize reaction' });

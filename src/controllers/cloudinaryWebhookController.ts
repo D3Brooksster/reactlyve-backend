@@ -38,12 +38,9 @@ const explicitWithRetry = async (
 
 export const handleCloudinaryModeration = async (req: Request, res: Response): Promise<void> => {
   try {
-    if (process.env.NODE_ENV === 'development') {
-      console.log('[CloudinaryWebhook] incoming payload:', JSON.stringify(req.body));
-      console.log('[CloudinaryWebhook] headers:', JSON.stringify(req.headers));
-    }
-    const { public_id, moderation_status, moderation_response } = req.body;
-    if (!public_id || !moderation_status) {
+    const { public_id, moderation_status, moderation_response } = req.body ?? {};
+    if (typeof public_id !== 'string' || !public_id.trim() ||
+        typeof moderation_status !== 'string' || !moderation_status.trim()) {
       res.status(400).json({ error: 'Missing required fields' });
       return;
     }
