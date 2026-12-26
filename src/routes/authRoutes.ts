@@ -22,8 +22,8 @@
 
 import { Router } from 'express';
 import passport from 'passport';
-import { googleCallback, getCurrentUser, logout } from '../controllers/authController';
-import { requireAuth, setOAuthStateCookie, verifyOAuthState } from '../middlewares/middleware';
+import { agreements, googleCallback, getCurrentUser, logout, signup } from '../controllers/authController';
+import { requireAuth, requireSession, setOAuthStateCookie, verifyOAuthState } from '../middlewares/middleware';
 
 const router = Router();
 
@@ -48,5 +48,7 @@ router.get(
 router.get('/me', requireAuth, getCurrentUser);
 
 router.post('/logout', logout);
+router.route('/signup').get(signup).post(signup).delete(signup);
+router.route('/agreements').get(requireSession, agreements).post(requireSession, agreements);
 
 export default router;

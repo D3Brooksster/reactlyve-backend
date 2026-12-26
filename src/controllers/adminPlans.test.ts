@@ -114,6 +114,13 @@ it('shows monthly rollover immediately and preserves fixed allowances', () => {
   expect(fixed).toMatchObject({ currentMessagesThisMonth: 8, reactionsReceivedThisMonth: 22 });
 });
 
+it('excludes private agreement receipts from the legacy limits response', async () => {
+  db.mockResolvedValue(data({ ...account, signup_agreements: { reference: 'private', receipts: [] } }));
+  const res = response();
+  await setUserLimits(request({ moderate_images: true }), res);
+  expect((res.json as jest.Mock).mock.calls[0][0].user).toEqual(account);
+});
+
 it('only marks actual quota edits as custom and protects special message caps', async () => {
   db.mockResolvedValue(data(account));
   await setUserLimits(request({ moderate_images: true }), response());

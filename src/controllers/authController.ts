@@ -1,5 +1,9 @@
-import { Request, Response } from 'express';
+import { CookieOptions, Request, Response } from 'express';
 import jwt from 'jsonwebtoken';
+import { query } from '../config/database.config';
+import { Policy, publishedPolicies, signupEnabled, SignupError } from '../utils/acceptThis';
+import { accountReference, outstanding, updateAgreements } from '../utils/agreements';
+import { completeSignup, expiredSignup, signupHash, signupLifetime } from '../utils/signup';
 import { planDetails } from '../plans';
 import { AppUser } from '../entity/User'; // Changed User to AppUser
 
@@ -16,32 +20,114 @@ export const generateToken = (user: AppUser):string => { // Changed User to AppU
 
 };
 
+const cookie: CookieOptions = {
+  httpOnly: true, sameSite: 'lax', secure: process.env.NODE_ENV === 'production',
+};
+const pendingCookie = { ...cookie, path: '/api/auth' };
+
+function startSession(res: Response, user: AppUser) {
+  res.clearCookie('pending_signup', pendingCookie);
+  res.cookie('token', generateToken(user), { ...cookie, maxAge: 7 * 864e5 });
+}
+
 export const googleCallback = (req: Request, res: Response) => {
-  const user = req.user as AppUser; // Changed User to AppUser
-  const token = generateToken(user);
-  const cookieOptions: any = {
-    httpOnly: true,
-    sameSite: 'lax',
-    maxAge: 7 * 864e5,
-  };
-  if (process.env.NODE_ENV === 'production') {
-    cookieOptions.secure = true;
+  const user = req.user as AppUser | { pendingSignup: string };
+  const frontend = new URL(process.env.FRONTEND_URL!).origin;
+  if ('pendingSignup' in user) {
+    res.clearCookie('token', cookie);
+    res.cookie('pending_signup', user.pendingSignup, { ...pendingCookie, maxAge: signupLifetime });
+    res.redirect(frontend + '/signup');
+    return;
   }
-  res.cookie('token', token, cookieOptions);
-  const redirectUrl = `${process.env.FRONTEND_URL}/auth/success`;
-  res.redirect(redirectUrl);
-  return; // Adjusted for void compatibility
+  startSession(res, user);
+  res.redirect(frontend + '/auth/success');
 };
 
-export const logout = (req: Request, res: Response) => {
-  const cookieOptions: any = {
-    httpOnly: true,
-    sameSite: 'lax',
+function policyRoute(handler: (req: Request, res: Response) => Promise<void>) {
+  return async (req: Request, res: Response) => {
+    res.set('Cache-Control', 'no-store');
+    try {
+      if (req.get('Origin') !== new URL(process.env.FRONTEND_URL!).origin) {
+        throw new SignupError(403, 'Invalid origin.');
+      }
+      await handler(req, res);
+    } catch (error) {
+      if (error instanceof SignupError) {
+        res.status(error.status).json({ error: error.message });
+        return;
+      }
+      res.status(503).json({ error: 'Could not complete the policy review. Please try again.' });
+    }
   };
-  if (process.env.NODE_ENV === 'production') {
-    cookieOptions.secure = true;
+}
+
+function validateAgreements(req: Request, challenge: string, policies: Policy[]) {
+  const { agreements } = req.body ?? {};
+  if (req.method !== 'POST' || !req.is('application/json') || !Array.isArray(agreements)) {
+    throw new SignupError(400, 'Provide your policy agreements.');
   }
-  res.clearCookie('token', cookieOptions);
+  if (req.body.challenge !== challenge) throw new SignupError(409, 'Your account changed. Refresh the page.');
+  if (agreements.length !== policies.length) throw new SignupError(400, 'Confirm each required policy.');
+  for (const { kind, version, emailRequired = false } of policies) {
+    const agreement = agreements.find(item => item?.kind === kind);
+    if (agreement?.agreed !== true) throw new SignupError(400, 'Confirm each required policy.');
+    if ('email' in agreement || 'reference' in agreement) {
+      throw new SignupError(400, 'Account details are supplied by Reactlyve.');
+    }
+    if (agreement.version !== version || (agreement.emailRequired ?? false) !== emailRequired) {
+      throw new SignupError(409, 'Policies changed. Review them again.');
+    }
+  }
+}
+
+export const signup = policyRoute(async (req, res) => {
+  const token = req.cookies?.pending_signup;
+  if (typeof token !== 'string' || !/^[a-f0-9]{64}$/.test(token)) throw expiredSignup();
+  const hash = signupHash(token);
+  const { rows: [pending] } = await query(
+    'SELECT reference FROM pending_signups WHERE token_hash = $1 AND expires_at > NOW()', [hash]
+  );
+  if (!pending) throw expiredSignup();
+  const challenge = pending.reference;
+  if (req.method === 'DELETE') {
+    if (req.body?.challenge !== undefined && req.body.challenge !== challenge) {
+      throw new SignupError(409, 'Signup changed. Refresh the page.');
+    }
+    await query('DELETE FROM pending_signups WHERE token_hash = $1', [hash]);
+    res.clearCookie('pending_signup', pendingCookie);
+    res.status(200).json({ success: true });
+    return;
+  }
+  if (req.method === 'GET') {
+    res.status(200).json({ policies: await publishedPolicies(), challenge });
+    return;
+  }
+  const policies = await publishedPolicies();
+  validateAgreements(req, challenge, policies);
+  const user = await completeSignup(hash, challenge, policies);
+  startSession(res, user);
+  res.status(200).json({ success: true });
+});
+
+export const agreements = policyRoute(async (req, res) => {
+  const user = req.user as AppUser;
+  if (!user) throw new SignupError(401, 'Sign in again.');
+  const policies = signupEnabled() ? outstanding(await publishedPolicies(), user.signup_agreements) : [];
+  if (req.method === 'GET') {
+    const data = policies.length ? { challenge: await accountReference(user), policies } : { policies };
+    res.status(200).json(data);
+    return;
+  }
+  const challenge = user.signup_agreements?.reference;
+  if (!challenge || !policies.length) throw new SignupError(409, 'Review the current policies.');
+  validateAgreements(req, challenge, policies);
+  await updateAgreements(user.id, challenge, policies);
+  res.status(200).json({ success: true });
+});
+
+export const logout = (req: Request, res: Response) => {
+  res.clearCookie('pending_signup', pendingCookie);
+  res.clearCookie('token', cookie);
   res.status(200).json({ message: 'Logged out successfully' });
 };
 

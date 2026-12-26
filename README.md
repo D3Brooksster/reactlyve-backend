@@ -139,6 +139,49 @@ JWT_EXPIRES_IN=1h # Token expiry, e.g., 1h or 7d
 
 **Note:** Ensure `GOOGLE_CALLBACK_URL` matches the redirect URI configured in your Google Cloud Console for the OAuth client.
 
+### Configuring AcceptThis policy review
+
+Leave `ACCEPTTHIS_SIGNUP_POLICIES` unset for the existing Google signup flow.
+Once the frontend supports signup and account reviews and the required documents are published in
+Reactlyve’s AcceptThis account, set it to `terms` or `terms,acceptable`.
+Existing users can sign in, view or delete their account and log out. Other
+authenticated operations require current agreements. If a required document is
+unpublished or AcceptThis is unavailable, these operations and new signups pause.
+
+A new Google user receives a ten-minute, HTTP-only `pending_signup` cookie.
+The API stores the pending profile separately and deletes expired attempts every minute.
+Calls to `/api/auth/signup` use credentials and the origin configured by `FRONTEND_URL`.
+GET returns `{challenge, policies: [{kind, version}]}`. POST JSON must echo
+`{challenge, agreements: [{kind, version, agreed: true}]}` for every required version.
+DELETE cancels the attempt. A 401 requires fresh sign-in, a 409 requires another review
+and a 503 means the service is temporarily unavailable.
+
+For each policy, the backend sends agreement details and either an opaque account
+reference or the account email, never both. Email linking is enabled per policy in
+AcceptThis. When it is required, the API returns `emailRequired: true` on the policy.
+Explain this to the user and echo the flag in the submitted agreement. The API always
+reads the address from the Google signup or authenticated account. No email or customer
+reference belongs in the browser submission. Changing the linking mode requires review
+even when the document version stays the same.
+
+Only the main English edition is supported. Policy links must pin
+`?area=*&lang=en&source={version}&v={version}`. If AcceptThis selects a regional
+edition for the backend or returns mismatched versions, review pauses.
+
+The backend saves each validated receipt on the pending attempt so retries can reuse it.
+On completion, the account keeps the reference and the receipt IDs, kinds, versions
+and timestamps, along with the linking mode. Cookie choices and permission to record
+a reaction remain independent.
+
+On an existing account, `GET /api/profile/me` includes `policyReview` with the value
+`current`, `required` or `unavailable` when enabled. Protected calls return 428
+(`POLICY_REVIEW_REQUIRED`) or 503 (`POLICY_REVIEW_UNAVAILABLE`) if review is needed
+or cannot be checked. `GET /api/auth/agreements` lists only versions still due.
+Submit them using the same POST format as signup. Refresh the list after any partial
+failure. Each new receipt replaces the account’s previous receipt for that policy.
+Protected calls cache published versions for up to 60 seconds. Agreement reviews
+always fetch current versions. Public recipient routes are unaffected.
+
 ## API Endpoints
 
 The API provides several route groups for different functionalities:

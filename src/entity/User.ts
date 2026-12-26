@@ -1,4 +1,7 @@
 import { planDetails, type PlanId } from '../plans';
+import type { Receipt } from '../utils/acceptThis';
+
+export type AccountAgreements = { reference: string; receipts: Receipt[] };
 
 export interface AppUser { // Renamed from User to AppUser
   id: string;            // UUID string
@@ -11,6 +14,7 @@ export interface AppUser { // Renamed from User to AppUser
   blocked: boolean;
   created_at: Date;
   updated_at: Date;
+  signup_agreements?: AccountAgreements | null;
   plan_id?: PlanId;
   special_occasion_credits?: number;
   max_messages_per_month?: number;

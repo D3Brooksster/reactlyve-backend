@@ -8,6 +8,7 @@ import { startMediaCleanup } from './jobs/mediaCleanup';
 import pool from './config/database.config';
 import passport from './config/passport';
 import authRoutes from './routes/authRoutes';
+import { getPolicy } from './controllers/policyController';
 import messageRoutes from './routes/messageRoutes';
 import userProfileRoutes from './routes/userProfileRoutes';
 import adminRoutes from './routes/adminRoutes';
@@ -54,6 +55,7 @@ app.use((req, res, next) => {
 });
 
 app.use('/api/auth', authRoutes);
+app.get('/api/policies/:kind', getPolicy);
 app.use('/api', messageRoutes); // Assuming this is for general messages, e.g. /api/messages
 app.use('/api/profile', userProfileRoutes);
 app.use('/api/admin', adminRoutes);
@@ -76,6 +78,12 @@ function onListening() {
 
   startMediaCleanup();
 
+  // Expiry is checked on every request, even between cleanup runs.
+  setInterval(() => {
+    pool.query('DELETE FROM pending_signups WHERE expires_at <= NOW()')
+      .catch(() => console.error('Could not remove expired signups.'));
+  }, 60_000).unref();
+
   // Schedule the inactive account cleanup job
   cron.schedule('0 0 * * *', async () => {
     log('Running scheduled job: deleteInactiveAccounts at midnight');
@@ -96,6 +104,7 @@ const migrations = [
   '202612241200_link_redemption.sql',
   '202612241500_first_reaction.sql',
   '202612251500_account_plans.sql',
+  '202612252200_signup_agreements.sql',
 ];
 const prepareMessages = migrations.map(file => readFileSync(join(__dirname, '../migrations', file), 'utf8'));
 pool.query(prepareMessages.join('\n')).then(() => {

@@ -263,8 +263,8 @@ export const setUserLimits = async (req: Request, res: Response): Promise<void> 
       res.status(404).json({ error: 'User not found or update failed.' });
       return;
     }
-    // Return all fields of the updated user, as fetched by RETURNING *
-    const updatedUser = rows[0] as AppUser;
+    // Preserve the legacy field names without exposing policy receipts.
+    const { signup_agreements: _privateReceipts, ...updatedUser } = rows[0] as AppUser;
     if (process.env.NODE_ENV === 'development') {
       log('[setUserLimits] updated user:', updatedUser);
     }

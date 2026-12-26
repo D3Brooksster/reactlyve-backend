@@ -1,5 +1,6 @@
 import { Request, Response } from 'express';
 import { query } from '../config/database.config';
+import { policyReview } from '../utils/agreements';
 import { accountDetails, AppUser } from '../entity/User';
 import { deleteAccount } from '../utils/deleteAccount';
 
@@ -8,7 +9,9 @@ export const getMyProfile = async (req: Request, res: Response): Promise<void> =
     res.status(401).json({ error: 'Not authenticated' });
     return;
   }
-  res.json(accountDetails(req.user as AppUser));
+  const user = req.user as AppUser;
+  const review = await policyReview(user);
+  res.json({ ...accountDetails(user), ...(review && { policyReview: review }) });
 };
 
 export const deleteMyAccount = async (req: Request, res: Response): Promise<void> => {

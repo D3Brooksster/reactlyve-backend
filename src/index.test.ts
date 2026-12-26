@@ -78,6 +78,7 @@ describe('Cron job scheduling in src/index.ts', () => {
       expect(mockPrepare).toHaveBeenCalledWith(expect.stringContaining('redeemed_reaction_id'));
       expect(mockPrepare).toHaveBeenCalledWith(expect.stringContaining('single_use_only'));
       expect(mockPrepare).toHaveBeenCalledWith(expect.stringContaining('upload_sha256'));
+      expect(mockPrepare).toHaveBeenCalledWith(expect.stringContaining('pending_signups'));
       expect(mockAppListen).not.toHaveBeenCalled();
       expect(mockEnd).toHaveBeenCalledTimes(1);
       expect(process.exitCode).toBe(1);

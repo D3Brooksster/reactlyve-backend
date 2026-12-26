@@ -3,11 +3,13 @@ import jwt from 'jsonwebtoken';
 import crypto from 'crypto';
 import { AppUser } from '../entity/User'; // Import kept for type assertions
 import { query } from '../config/database.config';
+import { policyReview } from '../utils/agreements';
 // AuthenticatedRequest import removed
 
 // Global Express Request augmentation removed, will be handled by src/types/express.d.ts
 
-export const requireAuth = async (req: Request, res: Response, next: NextFunction):Promise<any> => {
+// Session-only routes let someone review policies, read their profile or delete their account.
+export const requireSession = async (req: Request, res: Response, next: NextFunction):Promise<any> => {
   let token: string | undefined;
   const authHeader = req.headers.authorization;
   if (authHeader?.startsWith('Bearer ')) {
@@ -24,11 +26,19 @@ export const requireAuth = async (req: Request, res: Response, next: NextFunctio
     const { rows } = await query('SELECT * FROM users WHERE id = $1', [payload.id]);
     if (!rows.length) return res.status(401).json({ error: 'User not found' });
     req.user = rows[0] as AppUser; // Changed User to AppUser
-    next();
+    return next();
   } catch {
     return res.status(401).json({ error: 'Invalid or expired token' });
   }
 };
+
+export const requireAuth = (req: Request, res: Response, next: NextFunction) =>
+  requireSession(req, res, async () => {
+    const status = await policyReview(req.user as AppUser);
+    if (status === 'required') return res.status(428).json({ code: 'POLICY_REVIEW_REQUIRED' });
+    if (status === 'unavailable') return res.status(503).json({ code: 'POLICY_REVIEW_UNAVAILABLE' });
+    next();
+  });
 
 export const requireAdmin = (req: Request, res: Response, next: NextFunction): void => {
   if (!req.user) {
