@@ -86,9 +86,42 @@ it.each(['GET', 'POST', 'DELETE'])('rejects unexpected origins on %s before read
 
 it('returns the published versions and challenge without profile or receipt data', async () => {
   const res = response();
-  await signup(request('GET'), res);
+  await signup(request('GET', { requestSignupEmail: true }), res);
   expect(res.json).toHaveBeenCalledWith({ policies, challenge });
   expect(confirmPolicy).not.toHaveBeenCalled();
+});
+
+function mockPendingSignupWithReceipts() {
+  // Each required policy reuses the receipt from a previous attempt.
+  policies.forEach(() => tx.mockResolvedValueOnce(result({ receipts, email: profile.email })));
+  tx.mockResolvedValueOnce(result(profile));
+}
+
+it.each([true, false, 'true', undefined])(
+  'only returns the created account email for an explicit boolean request (%j)',
+  async requestSignupEmail => {
+    mockPendingSignupWithReceipts();
+    tx.mockResolvedValueOnce(result({ id: 'created', ...profile }));
+    const res = response();
+    await signup(request('POST', {
+      challenge, agreements, requestSignupEmail, email: 'forged@example.com', signupEmail: 'forged@example.com',
+    }), res);
+    expect(res.status).toHaveBeenCalledWith(200);
+    expect(res.set).toHaveBeenCalledWith('Cache-Control', 'no-store');
+    expect(res.json).toHaveBeenCalledWith(requestSignupEmail === true
+      ? { success: true, signupEmail: profile.email }
+      : { success: true });
+  }
+);
+
+it('withholds the requested email when account creation fails', async () => {
+  mockPendingSignupWithReceipts();
+  tx.mockRejectedValueOnce(new Error('Insert failed'));
+  const res = response();
+  await signup(request('POST', { challenge, agreements, requestSignupEmail: true }), res);
+  expect(res.status).toHaveBeenCalledWith(503);
+  expect(res.json).toHaveBeenCalledWith({ error: 'Could not complete the policy review. Please try again.' });
+  expect(res.cookie).not.toHaveBeenCalled();
 });
 
 it('rejects an expired signup and allows cancellation without recording agreements', async () => {

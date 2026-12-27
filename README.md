@@ -156,6 +156,14 @@ GET returns `{challenge, policies: [{kind, version}]}`. POST JSON must echo
 DELETE cancels the attempt. A 401 requires fresh sign-in, a 409 requires another review
 and a 503 means the service is temporarily unavailable.
 
+Only when the customer selects an optional contact preference, include
+`requestSignupEmail: true` alongside `challenge` and `agreements` in the signup POST.
+After creating the account and issuing the session, the API returns
+`{success: true, signupEmail}` using the new account’s Google address.
+Otherwise a successful POST returns `{success: true}`. Keep the address in memory
+only to request a separate AcceptThis confirmation link. The customer must
+confirm their choices there. Delivery failure leaves account creation intact.
+
 For each policy, the backend sends agreement details and either an opaque account
 reference or the account email, never both. Email linking is enabled per policy in
 AcceptThis. When it is required, the API returns `emailRequired: true` on the policy.

@@ -106,7 +106,11 @@ export const signup = policyRoute(async (req, res) => {
   validateAgreements(req, challenge, policies);
   const user = await completeSignup(hash, challenge, policies);
   startSession(res, user);
-  res.status(200).json({ success: true });
+  // Use the account created by this challenge, even if another tab signs in.
+  res.status(200).json({
+    success: true,
+    ...(req.body.requestSignupEmail === true && { signupEmail: user.email }),
+  });
 });
 
 export const agreements = policyRoute(async (req, res) => {
