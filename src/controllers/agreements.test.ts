@@ -1,9 +1,9 @@
 import type { Request, Response } from 'express';
 import { query } from '../config/database.config';
 import { requireAuth, requireSession } from '../middlewares/middleware';
-import { cachedPolicies, confirmPolicy, publishedPolicies, SignupError } from '../utils/acceptThis';
+import { cachedPolicies, confirmPolicy, publishedPolicies, publishedSubscription, SignupError } from '../utils/acceptThis';
 import { inTransaction } from '../utils/transaction';
-import { agreements } from './authController';
+import { agreements, subscriptionAgreement } from './authController';
 import { getMyProfile } from './userProfileController';
 
 jest.mock('../config/database.config', () => ({ query: jest.fn() }));
@@ -12,7 +12,7 @@ jest.mock('../utils/transaction', () => ({ inTransaction: jest.fn() }));
 jest.mock('jsonwebtoken', () => ({ verify: () => ({ id: 'account' }) }));
 jest.mock('../utils/acceptThis', () => ({
   ...jest.requireActual('../utils/acceptThis'),
-  cachedPolicies: jest.fn(), publishedPolicies: jest.fn(), confirmPolicy: jest.fn(),
+  cachedPolicies: jest.fn(), publishedPolicies: jest.fn(), publishedSubscription: jest.fn(), confirmPolicy: jest.fn(),
 }));
 
 const env = process.env;
@@ -175,4 +175,89 @@ it('leaves normal session and profile responses intact when review is disabled',
   expect(res.json).toHaveBeenLastCalledWith({ policies: [] });
   expect(cachedPolicies).not.toHaveBeenCalled();
   expect(publishedPolicies).not.toHaveBeenCalled();
+});
+
+describe('Subscription Terms for a manual purchase', () => {
+  const policy = { kind: 'subscription', version: 2, emailRequired: true };
+  const receipt = { ...policy, id: 'subscription-id', stamp: 3000 };
+  const confirmation = { ...policy, agreed: true };
+  const body = { challenge, agreements: [confirmation] };
+
+  beforeEach(() => {
+    (publishedSubscription as jest.Mock).mockResolvedValue(policy);
+    (confirmPolicy as jest.Mock).mockResolvedValue(receipt);
+  });
+
+  it('requests only the current subscription edition on the paid path, leaving signup unchanged', async () => {
+    const res = response();
+    const req = request('GET', undefined, [accepted, renewed]);
+    await agreements(req, res);
+    expect(res.json).toHaveBeenCalledWith({ policies: [] });
+    expect(publishedSubscription).not.toHaveBeenCalled();
+    await subscriptionAgreement(req, res);
+    expect(res.json).toHaveBeenLastCalledWith({ challenge, policies: [policy] });
+    expect(res.set).toHaveBeenCalledWith('Cache-Control', 'no-store');
+    expect(confirmPolicy).not.toHaveBeenCalled();
+  });
+
+  it('confirms a revised edition with the locked account email, preserving other agreements and plan', async () => {
+    const earlier = { ...receipt, version: 1 };
+    const receipts = [accepted, renewed, earlier];
+    const res = response();
+    await subscriptionAgreement(request('GET', undefined, receipts), res);
+    expect(res.json).toHaveBeenLastCalledWith({ challenge, policies: [policy] });
+    tx.mockResolvedValueOnce({ rows: [{ signup_agreements: { reference: challenge, receipts }, email: 'account@example.com' }] });
+    await subscriptionAgreement(request('POST', body, receipts), res);
+    expect(confirmPolicy).toHaveBeenCalledWith(policy, 'account@example.com', 'review');
+    expect(tx).toHaveBeenCalledWith('UPDATE users SET signup_agreements = $2 WHERE id = $1', [
+      'account', { reference: challenge, receipts: [accepted, renewed, receipt] },
+    ]);
+    expect(res.json).toHaveBeenLastCalledWith({ current: true, version: 2 });
+    expect(publishedSubscription).toHaveBeenCalledTimes(2);
+  });
+
+  it('an existing receipt is reusable and private, including on a duplicate confirmation', async () => {
+    const receipts = [accepted, renewed, receipt];
+    const res = response();
+    tx.mockResolvedValueOnce({ rows: [{ signup_agreements: { reference: challenge, receipts } }] });
+    await subscriptionAgreement(request('GET', undefined, receipts), res);
+    await subscriptionAgreement(request('POST', body, receipts), res);
+    expect(res.json).toHaveBeenNthCalledWith(1, { current: true, version: 2 });
+    expect(res.json).toHaveBeenNthCalledWith(2, { current: true, version: 2 });
+    expect(confirmPolicy).not.toHaveBeenCalled();
+    expect(tx).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    [{ challenge, agreements: [] }, 400],
+    [{ challenge, agreements: [agree] }, 400],
+    [{ ...body, challenge: 'changed' }, 409],
+    [{ challenge, agreements: [{ ...confirmation, agreed: false }] }, 400],
+    [{ challenge, agreements: [{ ...confirmation, email: 'other@example.com' }] }, 400],
+    [{ challenge, agreements: [{ ...confirmation, version: 1 }] }, 409],
+    [{ challenge, agreements: [{ ...confirmation, emailRequired: false }] }, 409],
+  ] as const)('rejects invalid confirmation %j', async (payload, status) => {
+    const res = response();
+    await subscriptionAgreement(request('POST', payload), res);
+    expect(res.status).toHaveBeenCalledWith(status);
+    expect(confirmPolicy).not.toHaveBeenCalled();
+  });
+
+  it('does not record anything if the visitor is signed out, cross-origin or AcceptThis is unavailable', async () => {
+    const res = response();
+    const req = request('POST', body);
+    req.user = undefined;
+    await subscriptionAgreement(req, res);
+    expect(res.status).toHaveBeenLastCalledWith(401);
+    const foreign = request('POST', body);
+    foreign.get = jest.fn().mockReturnValue('https://example.org');
+    await subscriptionAgreement(foreign, res);
+    expect(res.status).toHaveBeenLastCalledWith(403);
+    expect(publishedSubscription).not.toHaveBeenCalled();
+    (publishedSubscription as jest.Mock).mockRejectedValue(new SignupError(503, 'Unavailable'));
+    await subscriptionAgreement(request('POST', body), res);
+    expect(res.status).toHaveBeenLastCalledWith(503);
+    expect(confirmPolicy).not.toHaveBeenCalled();
+    expect(tx).not.toHaveBeenCalled();
+  });
 });

@@ -1,7 +1,7 @@
 import { CookieOptions, Request, Response } from 'express';
 import jwt from 'jsonwebtoken';
 import { query } from '../config/database.config';
-import { Policy, publishedPolicies, signupEnabled, SignupError } from '../utils/acceptThis';
+import { Policy, publishedPolicies, publishedSubscription, signupEnabled, SignupError } from '../utils/acceptThis';
 import { accountReference, outstanding, updateAgreements } from '../utils/agreements';
 import { completeSignup, expiredSignup, signupHash, signupLifetime } from '../utils/signup';
 import { planDetails } from '../plans';
@@ -123,6 +123,25 @@ export const agreements = policyRoute(async (req, res) => {
   validateAgreements(req, challenge, policies);
   await updateAgreements(user.id, challenge, policies);
   res.status(200).json({ success: true });
+});
+
+export const subscriptionAgreement = policyRoute(async (req, res) => {
+  const user = req.user as AppUser;
+  if (!user) throw new SignupError(401, 'Sign in again.');
+  const policy = await publishedSubscription();
+  if (req.method === 'GET') {
+    if (outstanding([policy], user.signup_agreements).length) {
+      res.status(200).json({ challenge: await accountReference(user), policies: [policy] });
+      return;
+    }
+  } else {
+    const challenge = user.signup_agreements?.reference;
+    if (!challenge) throw new SignupError(409, 'Review the current Subscription Terms.');
+    validateAgreements(req, challenge, [policy]);
+    await updateAgreements(user.id, challenge, [policy]);
+  }
+  // A receipt acknowledges these terms only. Orders are agreed separately by email.
+  res.status(200).json({ current: true, version: policy.version });
 });
 
 export const logout = (req: Request, res: Response) => {

@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 
-export type Policy = { kind: 'terms' | 'acceptable'; version: number; emailRequired?: true };
+export type Policy = { kind: 'terms' | 'acceptable' | 'subscription'; version: number; emailRequired?: true };
 export type Receipt = Policy & { id: string; stamp: number };
 
 export function samePolicy(a: Policy, b: Policy): boolean {
@@ -53,8 +53,7 @@ async function request(route: 'config' | 'agreement', body?: object) {
   }
 }
 
-async function readPolicies(): Promise<Policy[]> {
-  const kinds = requiredKinds();
+async function readPolicies(kinds = requiredKinds()): Promise<Policy[]> {
   const config = await request('config');
   if (config?.site?.domain !== 'reactlyve.com') throw unavailable();
   return kinds.map((kind): Policy => {
@@ -67,6 +66,13 @@ async function readPolicies(): Promise<Policy[]> {
         (edition.requireEmail !== undefined && typeof edition.requireEmail !== 'boolean')) throw unavailable();
     return edition.requireEmail ? { kind, version, emailRequired: true } : { kind, version };
   });
+}
+
+// Subscription Terms apply only to paid requests. Always check the current
+// edition at review, confirmation and activation, without changing signup.
+export async function publishedSubscription(): Promise<Policy> {
+  const [policy] = await readPolicies(['subscription']);
+  return policy;
 }
 
 // Cache the request itself so concurrent protected operations share one read.
@@ -111,7 +117,8 @@ export async function confirmPolicy(
   policy: Policy, identifier: string, item: 'signup' | 'review' = 'signup'
 ): Promise<Receipt> {
   const { kind, version, emailRequired } = policy;
-  if (!requiredKinds().includes(kind) || !Number.isSafeInteger(version) || version < 1) throw unavailable();
+  const allowed = kind === 'subscription' ? item === 'review' : requiredKinds().includes(kind);
+  if (!allowed || !Number.isSafeInteger(version) || version < 1) throw unavailable();
   const id = randomUUID();
   const receipt = await request('agreement', {
     id, kind, version, agreed: true, item, area: '*', language: 'en', source: version,

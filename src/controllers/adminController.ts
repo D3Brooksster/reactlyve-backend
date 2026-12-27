@@ -3,6 +3,9 @@ import { query } from '../config/database.config';
 import { accountDetails, AppUser } from '../entity/User';
 import { BASE_PLANS, FIXED_RESET_DATE, monthStart } from '../plans';
 import { extractPublicIdAndResourceType } from '../utils/cloudinaryUtils';
+import { publishedSubscription, SignupError } from '../utils/acceptThis';
+import { outstanding } from '../utils/agreements';
+import { inTransaction } from '../utils/transaction';
 
 import { deleteAccount } from '../utils/deleteAccount';
 import { log } from "../utils/logger";
@@ -38,43 +41,63 @@ export const setUserPlan = async (req: Request, res: Response): Promise<void> =>
   }
 
   try {
-    if (grant) {
-      // Match the displayed balance to prevent simultaneous clicks granting two credits.
-      const { rows } = await query(
-        `UPDATE users
-         SET special_occasion_credits = special_occasion_credits + 1, updated_at = NOW()
-         WHERE id = $1 AND special_occasion_credits = $2 RETURNING ${accountColumns}`,
-        [userId, expectedCredits]
+    const result = await inTransaction(async client => {
+      // Lock the recipient's plan and receipts until the change is complete.
+      const { rows: [target] } = await client.query<Pick<AppUser, 'plan_id' | 'signup_agreements'>>(
+        'SELECT plan_id, signup_agreements FROM users WHERE id = $1 FOR UPDATE', [userId]
       );
-      if (!rows.length) {
-        const found = await query('SELECT id FROM users WHERE id = $1', [userId]);
-        if (!found.rows.length) res.status(404).json({ error: 'User not found.' });
-        else res.status(409).json({ error: 'Credit balance has changed. Refresh before granting a credit.' });
-        return;
-      }
-      res.json({ user: accountDetails(rows[0]) });
-      return;
-    }
+      if (!target) return { status: 404, error: 'User not found.' };
 
-    const limits = BASE_PLANS[plan as keyof typeof BASE_PLANS];
-    const now = new Date();
-    // Preserve in-period usage, role, separate credits and caps on existing messages.
-    const { rows } = await query(
-      `UPDATE users SET plan_id = $2,
-         max_messages_per_month = $3, max_reactions_per_month = $4, max_reactions_per_message = $5,
-         current_messages_this_month = CASE WHEN last_usage_reset_date >= $6 THEN current_messages_this_month ELSE 0 END,
-         reactions_received_this_month = CASE WHEN last_usage_reset_date >= $6 THEN reactions_received_this_month ELSE 0 END,
-         last_usage_reset_date = $7, updated_at = NOW()
-       WHERE id = $1 RETURNING ${accountColumns}`,
-      [userId, plan, limits.messages, limits.reactions, limits.perMessage, monthStart(now),
-       plan === 'free' ? FIXED_RESET_DATE : now]
-    );
-    if (!rows.length) {
-      res.status(404).json({ error: 'User not found.' });
+      const downgrade = plan === 'free' || (target.plan_id === 'creator' && plan === 'plus');
+      if (grant || (!downgrade && target.plan_id !== plan)) {
+        const policy = await publishedSubscription();
+        if (outstanding([policy], target.signup_agreements).length) {
+          return {
+            status: 409, code: 'SUBSCRIPTION_AGREEMENT_REQUIRED',
+            error: 'This user must accept the current Subscription Terms before activation.',
+          };
+        }
+      }
+
+      if (grant) {
+        // Match the displayed balance to prevent simultaneous clicks granting two credits.
+        const { rows } = await client.query(
+          `UPDATE users
+           SET special_occasion_credits = special_occasion_credits + 1, updated_at = NOW()
+           WHERE id = $1 AND special_occasion_credits = $2 RETURNING ${accountColumns}`,
+          [userId, expectedCredits]
+        );
+        if (!rows.length) return { status: 409, error: 'Credit balance has changed. Refresh before granting a credit.' };
+        return { user: accountDetails(rows[0]) };
+      }
+
+      const limits = BASE_PLANS[plan as keyof typeof BASE_PLANS];
+      const now = new Date();
+      // Preserve in-period usage, role, separate credits and caps on existing messages.
+      const { rows } = await client.query(
+        `UPDATE users SET plan_id = $2,
+           max_messages_per_month = $3, max_reactions_per_month = $4, max_reactions_per_message = $5,
+           current_messages_this_month = CASE WHEN last_usage_reset_date >= $6 THEN current_messages_this_month ELSE 0 END,
+           reactions_received_this_month = CASE WHEN last_usage_reset_date >= $6 THEN reactions_received_this_month ELSE 0 END,
+           last_usage_reset_date = $7, updated_at = NOW()
+         WHERE id = $1 RETURNING ${accountColumns}`,
+        [userId, plan, limits.messages, limits.reactions, limits.perMessage, monthStart(now),
+         plan === 'free' ? FIXED_RESET_DATE : now]
+      );
+      return { user: accountDetails(rows[0]) };
+    });
+    if (result.error) {
+      const { status, ...body } = result;
+      res.status(status).json(body);
+    } else res.json(result);
+  } catch (error) {
+    if (error instanceof SignupError) {
+      res.status(503).json({
+        code: 'SUBSCRIPTION_AGREEMENT_UNAVAILABLE',
+        error: 'Could not verify the current Subscription Terms. Please try again.',
+      });
       return;
     }
-    res.json({ user: accountDetails(rows[0]) });
-  } catch (error) {
     console.error('Error assigning a plan:', error);
     res.status(500).json({ error: 'Failed to assign plan.' });
   }

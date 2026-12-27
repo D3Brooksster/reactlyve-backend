@@ -1,4 +1,4 @@
-import { cachedPolicies, confirmPolicy, publishedPolicies, signupEnabled } from './acceptThis';
+import { cachedPolicies, confirmPolicy, publishedPolicies, publishedSubscription, signupEnabled } from './acceptThis';
 
 const original = process.env.ACCEPTTHIS_SIGNUP_POLICIES;
 const originalFetch = global.fetch;
@@ -83,6 +83,34 @@ it('returns only the configured published editions for this site', async () => {
 });
 
 const edition = { area: '*', source: 3, versions: { en: 3 }, requireEmail: true };
+
+it('reads fresh Subscription Terms independently of the signup policy list and cache', async () => {
+  remote.mockResolvedValueOnce(config(2))
+    .mockResolvedValueOnce(Response.json({
+      site: { domain: 'reactlyve.com' }, versions: { subscription: 3 }, policyEditions: { subscription: edition },
+    }))
+    .mockResolvedValueOnce(config(4));
+  const signup = await publishedPolicies();
+  const subscription = await publishedSubscription();
+  expect(subscription).toEqual({ kind: 'subscription', version: 3, emailRequired: true });
+  await expect(publishedSubscription()).rejects.toMatchObject({ status: 503 });
+  await expect(cachedPolicies()).resolves.toEqual(signup);
+  expect(remote).toHaveBeenCalledTimes(3);
+});
+
+it('only allows subscription confirmations as a separate review, including for legacy accounts', async () => {
+  delete process.env.ACCEPTTHIS_SIGNUP_POLICIES;
+  reply();
+  const subscription = { kind: 'subscription', version: 3, emailRequired: true } as const;
+  await expect(confirmPolicy(subscription, 'person@example.com', 'signup')).rejects.toMatchObject({ status: 503 });
+  const result = await confirmPolicy(subscription, 'person@example.com', 'review');
+  expect(remote).toHaveBeenCalledTimes(1);
+  expect(result).toEqual({ ...subscription, id: expect.any(String), stamp });
+  expect(JSON.parse(remote.mock.calls[0][1].body)).toEqual({
+    id: result.id, kind: 'subscription', version: 3, agreed: true, item: 'review',
+    area: '*', language: 'en', source: 3, email: 'person@example.com',
+  });
+});
 
 it('exposes email linking only for policies requiring it, independently of publication', async () => {
   remote.mockResolvedValue(Response.json({

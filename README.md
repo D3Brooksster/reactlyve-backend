@@ -182,6 +182,26 @@ failure. Each new receipt replaces the account’s previous receipt for that pol
 Protected calls cache published versions for up to 60 seconds. Agreement reviews
 always fetch current versions. Public recipient routes are unaffected.
 
+### Subscription Terms for manual purchases
+
+Keep `subscription` out of `ACCEPTTHIS_SIGNUP_POLICIES`. A signed-in customer
+reviews the current Subscription Terms separately for Plus, Creator or a
+Special Occasion credit. `GET /api/auth/subscription-agreement` returns the
+same challenge and policy format as signup with just `subscription`. Submit
+the same POST format to that endpoint after the customer checks the box.
+Successful confirmation, or a GET with a current receipt, returns
+`{current: true, version}`. Refresh the review on HTTP 409.
+
+One receipt covers that edition and email-linking mode across all three offers.
+Confirming terms records a receipt only. Agree the order separately by email
+before using the admin plan controls. Each paid activation, upgrade or extra
+credit checks the recipient's receipt against the live edition. HTTP 409
+(`SUBSCRIPTION_AGREEMENT_REQUIRED`) means the customer must confirm the current
+terms in Reactlyve. HTTP 503 (`SUBSCRIPTION_AGREEMENT_UNAVAILABLE`) means the
+edition could not be verified. Neither changes the account allowance.
+An unchanged base plan, a downgrade from Creator to Plus, and a return to Free
+do not require a new subscription confirmation.
+
 ## API Endpoints
 
 The API provides several route groups for different functionalities:
