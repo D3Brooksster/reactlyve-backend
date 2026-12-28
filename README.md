@@ -156,13 +156,14 @@ GET returns `{challenge, policies: [{kind, version}]}`. POST JSON must echo
 DELETE cancels the attempt. A 401 requires fresh sign-in, a 409 requires another review
 and a 503 means the service is temporarily unavailable.
 
-Only when the customer selects an optional contact preference, include
-`requestSignupEmail: true` alongside `challenge` and `agreements` in the signup POST.
-After creating the account and issuing the session, the API returns
-`{success: true, signupEmail}` using the new account’s Google address.
-Otherwise a successful POST returns `{success: true}`. Keep the address in memory
-only to request a separate AcceptThis confirmation link. The customer must
-confirm their choices there. Delivery failure leaves account creation intact.
+For optional contact choices, use the separate `GET /api/auth/signup/preferences`
+with the pending cookie and the same origin. A 204 hides the optional form.
+Only explicit opt-ins add `preferences: {form, privacy, choices}` to POST.
+Account creation commits before delivery and successful responses can include
+`marketing` with `confirmed`, `requested`, `unchanged` or `unavailable`.
+The old `requestSignupEmail: true` response remains available to existing
+bundles that omit `preferences`. See the [activation and recovery guide](docs/acceptthis.md)
+for server verification, database changes, Render configuration and token rotation.
 
 For each policy, the backend sends agreement details and either an opaque account
 reference or the account email, never both. Email linking is enabled per policy in

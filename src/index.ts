@@ -18,6 +18,7 @@ import webhookRoutes from './routes/webhookRoutes';
 import cron from 'node-cron';
 import { deleteInactiveAccounts } from './jobs/accountCleanupJob';
 import { log, warn } from './utils/logger';
+import { registerAcceptThisReceiver, startAcceptThisTokenMaintenance } from './utils/acceptThisTokens';
 
 // Silence console.log and console.warn in production
 if (process.env.NODE_ENV !== 'development') {
@@ -27,6 +28,9 @@ if (process.env.NODE_ENV !== 'development') {
 
 const app = express();
 app.set('trust proxy', 2);
+
+// The signature covers the original bytes. Do not parse or log token deliveries.
+registerAcceptThisReceiver(app);
 
 // Keep personalised responses, errors and single-use links out of shared caches.
 app.use('/api', (_req, res, next) => {
@@ -86,6 +90,7 @@ function onListening() {
   }
 
   startMediaCleanup();
+  startAcceptThisTokenMaintenance();
 
   // Expiry is checked on every request, even between cleanup runs.
   setInterval(() => {
@@ -114,6 +119,8 @@ const migrations = [
   '202612241500_first_reaction.sql',
   '202612251500_account_plans.sql',
   '202612252200_signup_agreements.sql',
+  '202612281100_signup_consent.sql',
+  '202612281200_acceptthis_tokens.sql',
 ];
 const prepareMessages = migrations.map(file => readFileSync(join(__dirname, '../migrations', file), 'utf8'));
 pool.query(prepareMessages.join('\n')).then(() => {

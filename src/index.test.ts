@@ -49,6 +49,7 @@ jest.mock('express', () => {
   });
   // Attach json and urlencoded middleware creators
   mockExpress.json = actual.json;
+  mockExpress.raw = actual.raw;
   mockExpress.urlencoded = actual.urlencoded;
   // Expose Router for routers imported from express
   mockExpress.Router = actual.Router;
@@ -80,6 +81,8 @@ describe('Cron job scheduling in src/index.ts', () => {
       expect(mockPrepare).toHaveBeenCalledWith(expect.stringContaining('single_use_only'));
       expect(mockPrepare).toHaveBeenCalledWith(expect.stringContaining('upload_sha256'));
       expect(mockPrepare).toHaveBeenCalledWith(expect.stringContaining('pending_signups'));
+      expect(mockPrepare).toHaveBeenCalledWith(expect.stringContaining('google_email_evidence'));
+      expect(mockPrepare).toHaveBeenCalledWith(expect.stringContaining('marketing_form'));
       expect(mockAppListen).not.toHaveBeenCalled();
       expect(mockEnd).toHaveBeenCalledTimes(1);
       expect(process.exitCode).toBe(1);

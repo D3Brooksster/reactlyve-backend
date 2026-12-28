@@ -1,5 +1,6 @@
 import passport from 'passport';
 import { googleAccount } from '../utils/signup';
+import { googleEmailAuthority } from '../utils/googleEmail';
 import { Strategy as GoogleStrategy } from 'passport-google-oauth20';
 import { query } from './database.config';
 import { AppUser } from '../entity/User'; // Changed User to AppUser
@@ -30,6 +31,7 @@ passport.use(new GoogleStrategy(
     try {
       return done(null, await googleAccount({
         google_id: profile.id, email: profile.emails?.[0]?.value!,
+        authority: googleEmailAuthority(profile),
         name: profile.displayName, picture: profile.photos?.[0]?.value,
       }));
     } catch (err) {

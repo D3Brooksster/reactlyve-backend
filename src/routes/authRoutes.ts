@@ -22,7 +22,7 @@
 
 import { Router } from 'express';
 import passport from 'passport';
-import { agreements, googleCallback, getCurrentUser, logout, signup, subscriptionAgreement } from '../controllers/authController';
+import { agreements, googleCallback, getCurrentUser, logout, signup, signupPreferences, subscriptionAgreement } from '../controllers/authController';
 import { requireAuth, requireSession, setOAuthStateCookie, verifyOAuthState } from '../middlewares/middleware';
 
 const router = Router();
@@ -49,6 +49,7 @@ router.get('/me', requireAuth, getCurrentUser);
 
 router.post('/logout', logout);
 router.route('/signup').get(signup).post(signup).delete(signup);
+router.get('/signup/preferences', signupPreferences);
 router.route('/agreements').get(requireSession, agreements).post(requireSession, agreements);
 router.route('/subscription-agreement')
   .get(requireAuth, subscriptionAgreement)

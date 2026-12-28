@@ -1,10 +1,12 @@
-import type { Request, Response } from 'express';
+import type { Request, Response as ExpressResponse } from 'express';
 import pool, { query } from '../config/database.config';
 import { confirmPolicy, publishedPolicies, SignupError } from '../utils/acceptThis';
 import { googleAccount, signupHash } from '../utils/signup';
 import { inTransaction } from '../utils/transaction';
-import { googleCallback, signup } from './authController';
+import { requestAcceptThisSignup } from '../utils/acceptThisTokens';
+import { googleCallback, signup, signupPreferences } from './authController';
 
+jest.mock('../utils/acceptThisTokens', () => ({ requestAcceptThisSignup: jest.fn() }));
 jest.mock('../config/database.config', () => ({
   __esModule: true, default: { query: jest.fn() }, query: jest.fn(),
 }));
@@ -33,8 +35,8 @@ function request(method = 'POST', body: unknown = { agreements, challenge }, fro
 function response() {
   return {
     status: jest.fn().mockReturnThis(), json: jest.fn(), redirect: jest.fn(), set: jest.fn(),
-    clearCookie: jest.fn(), cookie: jest.fn(),
-  } as unknown as Response;
+    clearCookie: jest.fn(), cookie: jest.fn(), end: jest.fn(),
+  } as unknown as ExpressResponse;
 }
 
 beforeEach(() => {
@@ -48,6 +50,182 @@ beforeEach(() => {
   (publishedPolicies as jest.Mock).mockResolvedValue(policies);
 });
 afterEach(() => { process.env = env; });
+
+const form = {
+  domain: 'reactlyve.com', form: 7, privacy: 2, days: 365,
+  labels: { email: 'Send offers', updates: 'Send updates', sms: 'Send SMS' },
+};
+const choices = { email: false, updates: true, sms: false };
+const preferences = { form: form.form, privacy: form.privacy, choices };
+const marketing = requestAcceptThisSignup as jest.Mock;
+const fetchOriginal = global.fetch;
+const evidence = { reference: challenge, authority: 'workspace' };
+
+describe('optional marketing consent', () => {
+  beforeEach(() => { global.fetch = jest.fn(); });
+  afterEach(() => {
+    global.fetch = fetchOriginal;
+    jest.useRealTimers();
+  });
+
+  function account(google_email_evidence: unknown = evidence, marketing_form: unknown = form) {
+    policies.forEach(() => tx.mockResolvedValueOnce(result({ receipts, email: profile.email })));
+    tx.mockResolvedValueOnce(result({ ...profile, google_email_evidence, marketing_form }));
+    tx.mockResolvedValueOnce(result({ id: 'created', ...profile }));
+  }
+
+  it('ties the OAuth evidence to a fresh attempt and clears it on an unverified replacement', async () => {
+    db.mockResolvedValue(result());
+    await googleAccount({ ...profile, authority: 'workspace' });
+    const [sql, params] = db.mock.calls[1];
+    expect(params[7]).toEqual({ reference: params[1], authority: 'workspace' });
+    expect(sql).toContain('google_email_evidence = EXCLUDED.google_email_evidence, marketing_form = NULL');
+    await googleAccount(profile);
+    expect(db.mock.calls[3][1][7]).toBeNull();
+    expect(db.mock.calls[3][1][1]).not.toBe(params[1]);
+  });
+
+  it('returns only public fields from the authenticated form and saves the exact snapshot', async () => {
+    marketing.mockResolvedValue(Response.json({ ...form, private: 'must not pass through' }));
+    db.mockResolvedValueOnce(result({ reference: challenge })).mockResolvedValueOnce({ rowCount: 1 });
+    const res = response();
+    await signupPreferences(request('GET'), res);
+    expect(res.set).toHaveBeenCalledWith('Cache-Control', 'no-store');
+    expect(marketing).toHaveBeenCalledWith({ method: 'GET', signal: expect.any(AbortSignal) });
+    expect(db).toHaveBeenLastCalledWith(expect.stringContaining('SET marketing_form'), [signupHash(token), challenge, form]);
+    expect(res.json).toHaveBeenCalledWith(form);
+  });
+
+  it('requires the correct origin and a live pending cookie before fetching a form', async () => {
+    const res = response();
+    await signupPreferences(request('GET', {}, 'https://example.org'), res);
+    expect(res.status).toHaveBeenCalledWith(403);
+    db.mockResolvedValueOnce(result());
+    await signupPreferences(request('GET'), res);
+    expect(res.status).toHaveBeenCalledWith(401);
+    expect(marketing).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    new Response(null, { status: 409 }),
+    Response.json({ ...form, domain: 'foreign.example' }),
+    Response.json({ ...form, privacy: '1' }),
+    Response.json({ ...form, days: -1 }),
+    Response.json({ ...form, labels: { email: '', sms: 'SMS' } }),
+    Response.json({ ...form, labels: { email: 'Offers', unknown: 'Unsupported' } }),
+    new Response('bad json'),
+    null,
+  ])('omits unavailable or invalid forms without interfering with signup %#', async remote => {
+    if (remote) marketing.mockResolvedValue(remote);
+    else marketing.mockRejectedValue(new Error('offline'));
+    const res = response();
+    await signupPreferences(request('GET'), res);
+    expect(res.status).toHaveBeenCalledWith(204);
+    expect(db).toHaveBeenCalledTimes(1);
+    account();
+    await signup(request(), res);
+    expect(res.json).toHaveBeenCalledWith({ success: true });
+    expect(marketing).toHaveBeenCalledTimes(1);
+  });
+
+  it('submits once after commit, with the account email only, and suppresses the legacy handoff', async () => {
+    account();
+    const res = response();
+    marketing.mockImplementation(async () => {
+      expect(res.cookie).toHaveBeenCalled();
+      expect(tx).toHaveBeenLastCalledWith(expect.stringContaining('INSERT INTO users'), expect.any(Array));
+      return Response.json({ id: 'first', revision: 1, stamp: Date.now(), expires: null }, { status: 201 });
+    });
+    const body = { challenge, agreements, preferences, email: 'fake@other.org', requestSignupEmail: true };
+    await signup(request('POST', body), res);
+    expect(res.json).toHaveBeenCalledWith({ success: true, marketing: 'confirmed' });
+    expect(JSON.parse(marketing.mock.calls[0][0].body)).toEqual({ email: profile.email, ...preferences, confirmed: true });
+    db.mockResolvedValueOnce(result());
+    await signup(request('POST', body), res);
+    expect(res.status).toHaveBeenLastCalledWith(401);
+    expect(marketing).toHaveBeenCalledTimes(1);
+    expect(global.fetch).not.toHaveBeenCalled();
+  });
+
+  it.each([null, { reference: 'previous', authority: 'gmail' }, { reference: challenge, authority: 'other' }])(
+    'requests email verification when server evidence is missing or invalid %#', async value => {
+      account(value);
+      (global.fetch as jest.Mock).mockResolvedValue(Response.json({}, { status: 202 }));
+      const res = response();
+      await signup(request('POST', {
+        challenge, agreements, preferences, email: 'fake@gmail.com', confirmed: true,
+        authoritative: true, email_verified: true, hd: 'example.com',
+      }), res);
+      expect(marketing).not.toHaveBeenCalled();
+      expect(global.fetch).toHaveBeenCalledTimes(1);
+      const [url, init] = (global.fetch as jest.Mock).mock.calls[0];
+      expect(url).toBe('https://api.acceptthis.co.uk/signup/3b7e89a8-3c94-4bbd-a228-fb6d2475bdfb');
+      expect(init.headers).toEqual({ 'Content-Type': 'application/json', Origin: origin });
+      expect(JSON.parse(init.body)).toEqual({ ...preferences, email: profile.email });
+      expect(res.json).toHaveBeenCalledWith({ success: true, marketing: 'requested' });
+    }
+  );
+
+  it.each([
+    null,
+    { ...preferences, confirmed: true },
+    { ...preferences, form: 8 },
+    { ...preferences, privacy: 3 },
+    { ...preferences, choices: { ...choices, updates: false } },
+    { ...preferences, choices: { ...choices, sms: true } },
+    { ...preferences, choices: { ...choices, partners: true } },
+    { ...preferences, choices: { ...choices, email: 'true' } },
+    { ...preferences, choices: { updates: true } },
+  ])('ignores missing, stale, unchecked or forged choices and still creates the account %#', async selection => {
+    account();
+    const res = response();
+    await signup(request('POST', { challenge, agreements, preferences: selection }), res);
+    expect(res.json).toHaveBeenCalledWith({ success: true, marketing: 'unavailable' });
+    expect(res.cookie).toHaveBeenCalled();
+    expect(marketing).not.toHaveBeenCalled();
+    expect(global.fetch).not.toHaveBeenCalled();
+  });
+
+  it('does not send choices without a server-side form or if the account transaction fails', async () => {
+    const body = { challenge, agreements, preferences };
+    const res = response();
+    account(evidence, null);
+    await signup(request('POST', body), res);
+    expect(res.status).toHaveBeenCalledWith(200);
+    policies.forEach(() => tx.mockResolvedValueOnce(result({ receipts, email: profile.email })));
+    tx.mockResolvedValueOnce(result({ ...profile, google_email_evidence: evidence, marketing_form: form }));
+    tx.mockRejectedValueOnce(new Error('account creation failed'));
+    await signup(request('POST', body), res);
+    expect(res.status).toHaveBeenLastCalledWith(503);
+    expect(marketing).not.toHaveBeenCalled();
+    expect(global.fetch).not.toHaveBeenCalled();
+  });
+
+  it.each([201, 400, 401, 409, 429, 500, 0])('keeps access on delivery failure or conflict (%i) without retrying', async status => {
+    account();
+    if (status) marketing.mockResolvedValue(Response.json({}, { status }));
+    else marketing.mockRejectedValue(new Error('offline'));
+    const res = response();
+    await signup(request('POST', { challenge, agreements, preferences }), res);
+    expect(res.cookie).toHaveBeenCalled();
+    expect(res.json).toHaveBeenCalledWith({ success: true, marketing: status === 409 ? 'unchanged' : 'unavailable' });
+    expect(marketing).toHaveBeenCalledTimes(1);
+    expect(global.fetch).not.toHaveBeenCalled();
+  });
+
+  it('aborts a stalled delivery and still returns the active session', async () => {
+    jest.useFakeTimers();
+    account();
+    marketing.mockReturnValue(new Promise(() => {}));
+    const res = response();
+    const pending = signup(request('POST', { challenge, agreements, preferences }), res);
+    await jest.advanceTimersByTimeAsync(2500);
+    await pending;
+    expect(marketing.mock.calls[0][0].signal.aborted).toBe(true);
+    expect(res.json).toHaveBeenCalledWith({ success: true, marketing: 'unavailable' });
+    expect(res.cookie).toHaveBeenCalled();
+  });
+});
 
 it('retains normal sign-in for existing users and immediate signup when disabled', async () => {
   const user = { id: 'existing' };

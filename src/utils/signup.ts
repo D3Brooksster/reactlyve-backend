@@ -5,8 +5,13 @@ import type { AccountAgreements, AppUser } from '../entity/User';
 import { BASE_PLANS, FIXED_RESET_DATE } from '../plans';
 import { confirmPolicy, Policy, Receipt, samePolicy, signupEnabled, SignupError } from './acceptThis';
 import { inTransaction } from './transaction';
+import type { GoogleAuthority } from './googleEmail';
 
 type Identity = { google_id: string; email: string; name: string; picture?: string };
+type PendingProfile = Identity & {
+  google_email_evidence?: { reference: string; authority: GoogleAuthority } | null;
+  marketing_form?: unknown;
+};
 
 export const signupLifetime = 10 * 60 * 1000;
 export const signupHash = (token: string) => createHash('sha256').update(token).digest('hex');
@@ -31,7 +36,9 @@ async function createAccount(
   return rows[0];
 }
 
-export async function googleAccount(profile: Identity): Promise<AppUser | { pendingSignup: string }> {
+export async function googleAccount(
+  profile: Identity & { authority?: GoogleAuthority | null }
+): Promise<AppUser | { pendingSignup: string }> {
   const { rows } = await query(
     'UPDATE users SET last_login = NOW() WHERE google_id = $1 RETURNING *', [profile.google_id]
   );
@@ -39,13 +46,18 @@ export async function googleAccount(profile: Identity): Promise<AppUser | { pend
   if (!signupEnabled()) return createAccount(pool, profile);
 
   const token = randomBytes(32).toString('hex');
+  const reference = randomUUID();
+  // Bind the evidence to this particular OAuth attempt. An older server
+  // replacing the row during a rolling deploy will issue a new reference.
+  const evidence = profile.authority ? { reference, authority: profile.authority } : null;
   await query(
-    `INSERT INTO pending_signups (token_hash, reference, google_id, email, name, picture, expires_at)
-     VALUES ($1, $2, $3, $4, $5, $6, NOW() + $7 * interval '1 millisecond')
+    `INSERT INTO pending_signups (token_hash, reference, google_id, email, name, picture, expires_at, google_email_evidence)
+     VALUES ($1, $2, $3, $4, $5, $6, NOW() + $7 * interval '1 millisecond', $8)
      ON CONFLICT (google_id) DO UPDATE SET token_hash = EXCLUDED.token_hash,
        reference = EXCLUDED.reference, email = EXCLUDED.email, name = EXCLUDED.name,
+       google_email_evidence = EXCLUDED.google_email_evidence, marketing_form = NULL,
        picture = EXCLUDED.picture, receipts = '[]'::jsonb, expires_at = EXCLUDED.expires_at`,
-    [signupHash(token), randomUUID(), profile.google_id, profile.email, profile.name, profile.picture, signupLifetime]
+    [signupHash(token), reference, profile.google_id, profile.email, profile.name, profile.picture, signupLifetime, evidence]
   );
   return { pendingSignup: token };
 }
@@ -78,12 +90,17 @@ export async function completeSignup(hash: string, reference: string, policies: 
   const receipts: Receipt[] = [];
   for (const policy of policies) receipts.push(await recordAgreement(hash, reference, policy));
   return inTransaction(async client => {
-    const { rows: [profile] } = await client.query<Identity>(
+    const { rows: [profile] } = await client.query<PendingProfile>(
       `DELETE FROM pending_signups
        WHERE token_hash = $1 AND reference = $2 AND expires_at > clock_timestamp()
-       RETURNING google_id, email, name, picture`, [hash, reference]
+       RETURNING google_id, email, name, picture, google_email_evidence, marketing_form`, [hash, reference]
     );
     if (!profile) throw expiredSignup();
-    return createAccount(client, profile, { reference, receipts });
+    const user = await createAccount(client, profile, { reference, receipts });
+    const evidence = profile.google_email_evidence;
+    const authoritative = evidence?.reference === reference &&
+      (evidence.authority === 'gmail' || evidence.authority === 'workspace') &&
+      user.google_id === profile.google_id && user.email === profile.email;
+    return { user, authoritative, marketingForm: profile.marketing_form };
   });
 }

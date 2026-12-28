@@ -4,6 +4,7 @@ import { query } from '../config/database.config';
 import { Policy, publishedPolicies, publishedSubscription, signupEnabled, SignupError } from '../utils/acceptThis';
 import { accountReference, outstanding, updateAgreements } from '../utils/agreements';
 import { completeSignup, expiredSignup, signupHash, signupLifetime } from '../utils/signup';
+import { loadSignupForm, submitSignupConsent } from '../utils/signupConsent';
 import { planDetails } from '../plans';
 import { AppUser } from '../entity/User'; // Changed User to AppUser
 
@@ -80,7 +81,7 @@ function validateAgreements(req: Request, challenge: string, policies: Policy[])
   }
 }
 
-export const signup = policyRoute(async (req, res) => {
+async function pendingSignup(req: Request) {
   const token = req.cookies?.pending_signup;
   if (typeof token !== 'string' || !/^[a-f0-9]{64}$/.test(token)) throw expiredSignup();
   const hash = signupHash(token);
@@ -88,7 +89,33 @@ export const signup = policyRoute(async (req, res) => {
     'SELECT reference FROM pending_signups WHERE token_hash = $1 AND expires_at > NOW()', [hash]
   );
   if (!pending) throw expiredSignup();
-  const challenge = pending.reference;
+  return { hash, challenge: pending.reference as string };
+}
+
+export const signupPreferences = policyRoute(async (req, res) => {
+  const { hash, challenge } = await pendingSignup(req);
+  try {
+    const form = await loadSignupForm();
+    if (form) {
+      // Only accept versions and purposes actually displayed for this attempt.
+      const { rowCount } = await query(
+        `UPDATE pending_signups SET marketing_form = $3
+         WHERE token_hash = $1 AND reference = $2 AND expires_at > clock_timestamp()`,
+        [hash, challenge, form]
+      );
+      if (rowCount === 1) {
+        res.json(form);
+        return;
+      }
+    }
+  } catch {
+    // No form is safer than presenting outdated or unverified choices.
+  }
+  res.status(204).end();
+});
+
+export const signup = policyRoute(async (req, res) => {
+  const { hash, challenge } = await pendingSignup(req);
   if (req.method === 'DELETE') {
     if (req.body?.challenge !== undefined && req.body.challenge !== challenge) {
       throw new SignupError(409, 'Signup changed. Refresh the page.');
@@ -104,9 +131,16 @@ export const signup = policyRoute(async (req, res) => {
   }
   const policies = await publishedPolicies();
   validateAgreements(req, challenge, policies);
-  const user = await completeSignup(hash, challenge, policies);
+  // The pending row can be consumed exactly once. Only the transaction that
+  // committed account creation may send this opt-in, outside the transaction.
+  const { user, authoritative, marketingForm } = await completeSignup(hash, challenge, policies);
   startSession(res, user);
-  // Use the account created by this challenge, even if another tab signs in.
+  if (req.body.preferences !== undefined) {
+    const marketing = await submitSignupConsent(user.email, authoritative, marketingForm, req.body.preferences);
+    res.status(200).json({ success: true, marketing });
+    return;
+  }
+  // Compatibility for deployed browser builds. Never use both delivery paths.
   res.status(200).json({
     success: true,
     ...(req.body.requestSignupEmail === true && { signupEmail: user.email }),
