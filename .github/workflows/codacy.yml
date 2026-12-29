@@ -58,7 +58,8 @@ jobs:
 
       # Codacy can emit multiple runs for one tool. GitHub requires unique
       # categories, including a trailing slash before the optional run ID.
-      - name: Assign a category to each Codacy SARIF run
+      - name: Prepare separate Codacy runs within GitHub's 20-run file limit
+        id: reports
         run: |
           node <<'NODE'
           const fs = require('node:fs');
@@ -70,10 +71,23 @@ jobs:
             counts.set(name, index);
             run.automationDetails = { ...run.automationDetails, id: 'codacy/' + name + '/' + index + '/' };
           }
-          fs.writeFileSync('categorized.sarif', JSON.stringify(report));
+          const { runs } = report;
+          if (!runs.length || runs.length > 40) throw new Error('Unexpected Codacy run count: ' + runs.length);
+          for (let offset = 0; offset < runs.length; offset += 20) {
+            fs.writeFileSync('codacy-' + offset + '.sarif', JSON.stringify({
+              ...report, runs: runs.slice(offset, offset + 20)
+            }));
+          }
+          fs.appendFileSync(process.env.GITHUB_OUTPUT, 'overflow=' + (runs.length > 20) + '\n');
           NODE
 
       - name: Upload SARIF results file
         uses: github/codeql-action/upload-sarif@v4
         with:
-          sarif_file: categorized.sarif
+          sarif_file: codacy-0.sarif
+
+      - name: Upload remaining Codacy runs
+        if: steps.reports.outputs.overflow == 'true'
+        uses: github/codeql-action/upload-sarif@v4
+        with:
+          sarif_file: codacy-20.sarif
