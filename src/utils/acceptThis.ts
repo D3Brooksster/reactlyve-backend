@@ -15,15 +15,19 @@ export class SignupError extends Error {
 
 export const acceptThisSite = '3b7e89a8-3c94-4bbd-a228-fb6d2475bdfb';
 const unavailable = () => new SignupError(503, 'Policies are temporarily unavailable.');
-let cache: { setting?: string; expires: number; policies: Promise<Policy[]> } | undefined;
+let cache: { setting: string; expires: number; policies: Promise<Policy[]> } | undefined;
+
+// Only explicit development/test environments permit the legacy signup modes.
+const localMode = () => process.env.NODE_ENV === 'development' || process.env.NODE_ENV === 'test';
+const policySetting = () => JSON.stringify([localMode(), process.env.ACCEPTTHIS_SIGNUP_POLICIES]);
 
 export function signupEnabled(): boolean {
-  return Boolean(process.env.ACCEPTTHIS_SIGNUP_POLICIES?.trim());
+  return !localMode() || Boolean(process.env.ACCEPTTHIS_SIGNUP_POLICIES?.trim());
 }
 
 function requiredKinds(): Policy['kind'][] {
   const kinds = process.env.ACCEPTTHIS_SIGNUP_POLICIES?.split(',').map(value => value.trim());
-  if (kinds?.length === 1 && kinds[0] === 'terms') return ['terms'];
+  if (localMode() && kinds?.length === 1 && kinds[0] === 'terms') return ['terms'];
   if (kinds?.length === 2 && kinds.includes('terms') && kinds.includes('acceptable')) {
     return ['terms', 'acceptable'];
   }
@@ -78,11 +82,11 @@ export async function publishedSubscription(): Promise<Policy> {
 // Cache the request itself so concurrent protected operations share one read.
 // Signup and reacceptance explicitly refresh instead of using a cached version.
 export function publishedPolicies(): Promise<Policy[]> {
-  const setting = process.env.ACCEPTTHIS_SIGNUP_POLICIES;
+  const setting = policySetting();
   const expires = Date.now() + 60_000;
   const policies: Promise<Policy[]> = readPolicies().then(result => {
     // A fresher check or stale-confirmation response may have superseded this one.
-    if (!cache || cache.setting !== setting || process.env.ACCEPTTHIS_SIGNUP_POLICIES !== setting) {
+    if (!cache || cache.setting !== setting || policySetting() !== setting) {
       throw unavailable();
     }
     return cache.policies === policies ? result : cache.policies;
@@ -95,7 +99,7 @@ export function publishedPolicies(): Promise<Policy[]> {
 }
 
 export function cachedPolicies(): Promise<Policy[]> {
-  if (cache && cache.setting === process.env.ACCEPTTHIS_SIGNUP_POLICIES && Date.now() < cache.expires) {
+  if (cache && cache.setting === policySetting() && Date.now() < cache.expires) {
     return cache.policies;
   }
   return publishedPolicies();

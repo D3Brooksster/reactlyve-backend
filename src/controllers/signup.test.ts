@@ -240,6 +240,19 @@ it('retains normal sign-in for existing users and immediate signup when disabled
   expect(publishedPolicies).not.toHaveBeenCalled();
 });
 
+it.each([undefined, '', 'terms', 'acceptable'])(
+  'never creates an account on a production callback when the policy list is %j', async value => {
+    process.env.NODE_ENV = 'production';
+    if (value === undefined) delete process.env.ACCEPTTHIS_SIGNUP_POLICIES;
+    else process.env.ACCEPTTHIS_SIGNUP_POLICIES = value;
+    db.mockResolvedValueOnce(result());
+    expect(await googleAccount(profile)).toEqual({ pendingSignup: expect.any(String) });
+    expect(pool.query).not.toHaveBeenCalled();
+    expect(confirmPolicy).not.toHaveBeenCalled();
+    expect(db.mock.calls[1][0]).toContain('INSERT INTO pending_signups');
+  }
+);
+
 it('defers creation, generates a short-lived opaque cookie and redirects the new Google identity', async () => {
   db.mockResolvedValueOnce(result());
   const user = await googleAccount(profile);
@@ -358,10 +371,14 @@ it('saves confirmed receipts across retries and only issues a session after the 
   expect(tx.mock.calls[1][1][1]).toBe(JSON.stringify([receipts[0]]));
 
   const stored = result({ receipts: [receipts[0]] });
+  db.mockResolvedValue(result({ reference: challenge, receipts: [receipts[0]] }));
+  const review = response();
+  await signup(request('GET'), review);
+  expect(review.json).toHaveBeenCalledWith({ policies: [policies[1]], approved: [policies[0]], challenge });
   tx.mockResolvedValueOnce(stored).mockResolvedValueOnce(stored).mockResolvedValueOnce(result())
     .mockResolvedValueOnce(result(profile)).mockResolvedValueOnce(result({ id: 'created' }));
   const res = response();
-  await signup(request(), res);
+  await signup(request('POST', { challenge, agreements: [agreements[1]] }), res);
   expect((confirmPolicy as jest.Mock).mock.calls).toEqual([
     [policies[0], challenge], [policies[1], challenge], [policies[1], challenge],
   ]);

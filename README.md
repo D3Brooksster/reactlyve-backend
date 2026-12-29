@@ -167,18 +167,32 @@ process with a 50 MiB file limit. A busy instance returns HTTP 429 with a
 
 ### Configuring AcceptThis policy review
 
-Leave `ACCEPTTHIS_SIGNUP_POLICIES` unset for the existing Google signup flow.
-Once the frontend supports signup and account reviews and the required documents are published in
-Reactlyve’s AcceptThis account, set it to `terms` or `terms,acceptable`.
+Verify `ACCEPTTHIS_SIGNUP_POLICIES=terms,acceptable` before release. A missing,
+incomplete or unsupported production list pauses account creation and protected
+operations. Only explicit `NODE_ENV=development` or `NODE_ENV=test` allows the
+legacy local modes of immediate creation (unset) or Terms alone (`terms`).
 Existing users can sign in, view or delete their account and log out. Other
 authenticated operations require current agreements. If a required document is
 unpublished or AcceptThis is unavailable, these operations and new signups pause.
 
+For **Create account**, GET `/api/auth/signup/prepare` with credentials for the
+challenge and policy list. POST the challenge and both explicit agreements to
+the same endpoint using the signup JSON format below. Navigate to
+`/api/auth/google?signup={attempt}` using the returned random launch identifier.
+A signed HTTP-only cookie carries just the approved editions, bound first to
+that launch, then its OAuth state and finally the pending signup. A regular
+`/api/auth/google` navigation starts without approvals. No Google callback
+confirms a policy or records an optional email choice.
+
 A new Google user receives a ten-minute, HTTP-only `pending_signup` cookie.
 The API stores the pending profile separately and deletes expired attempts every minute.
 Calls to `/api/auth/signup` use credentials and the origin configured by `FRONTEND_URL`.
-GET returns `{challenge, policies: [{kind, version}]}`. POST JSON must echo
-`{challenge, agreements: [{kind, version, agreed: true}]}` for every required version.
+GET returns `{challenge, policies: [{kind, version}]}` with only outstanding
+editions. When earlier choices or saved receipts still match, `approved`
+lists those editions separately. POST JSON must echo
+`{challenge, agreements: [{kind, version, agreed: true}]}` for each outstanding
+edition. Send `agreements: []` when all are approved. The server rechecks the
+current policy list and requires every receipt before creating the account.
 DELETE cancels the attempt. A 401 requires fresh sign-in, a 409 requires another review
 and a 503 means the service is temporarily unavailable.
 
@@ -199,7 +213,7 @@ reads the address from the Google signup or authenticated account. No email or c
 reference belongs in the browser submission. Changing the linking mode requires review
 even when the document version stays the same.
 
-Only the main English edition is supported. Policy links must pin
+Only the main English edition is supported. AcceptThis source links must pin
 `?area=*&lang=en&source={version}&v={version}`. If AcceptThis selects a regional
 edition for the backend or returns mismatched versions, review pauses.
 

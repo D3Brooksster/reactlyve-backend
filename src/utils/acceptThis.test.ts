@@ -1,6 +1,7 @@
 import { cachedPolicies, confirmPolicy, publishedPolicies, publishedSubscription, signupEnabled } from './acceptThis';
 
 const original = process.env.ACCEPTTHIS_SIGNUP_POLICIES;
+const originalMode = process.env.NODE_ENV;
 const originalFetch = global.fetch;
 const remote = jest.fn();
 const policy = { kind: 'terms', version: 3 } as const;
@@ -16,6 +17,8 @@ beforeEach(() => {
 afterEach(() => {
   jest.restoreAllMocks();
   global.fetch = originalFetch;
+  if (originalMode === undefined) delete process.env.NODE_ENV;
+  else process.env.NODE_ENV = originalMode;
   if (original === undefined) delete process.env.ACCEPTTHIS_SIGNUP_POLICIES;
   else process.env.ACCEPTTHIS_SIGNUP_POLICIES = original;
 });
@@ -70,6 +73,31 @@ it.each(['', '  ', 'acceptable', 'terms,terms', 'terms,privacy'])('rejects missi
   expect(signupEnabled()).toBe(Boolean(value.trim()));
   await expect(publishedPolicies()).rejects.toMatchObject({ status: 503 });
   expect(remote).not.toHaveBeenCalled();
+});
+
+it.each([undefined, '', ' ', 'terms', 'acceptable', 'terms,terms', 'terms,acceptable,privacy'])(
+  'requires both policies in production even when the setting is %j', async value => {
+    process.env.NODE_ENV = 'production';
+    if (value === undefined) delete process.env.ACCEPTTHIS_SIGNUP_POLICIES;
+    else process.env.ACCEPTTHIS_SIGNUP_POLICIES = value;
+    expect(signupEnabled()).toBe(true);
+    await expect(publishedPolicies()).rejects.toMatchObject({ status: 503 });
+    await expect(cachedPolicies()).rejects.toMatchObject({ status: 503 });
+    expect(remote).not.toHaveBeenCalled();
+  }
+);
+
+it('uses only the two current production agreements, including after a switch from local test mode', async () => {
+  remote.mockImplementation(() => config(3));
+  process.env.NODE_ENV = 'development';
+  delete process.env.ACCEPTTHIS_SIGNUP_POLICIES;
+  expect(signupEnabled()).toBe(false);
+  process.env.ACCEPTTHIS_SIGNUP_POLICIES = 'terms';
+  await expect(publishedPolicies()).resolves.toEqual([policy]);
+  process.env.NODE_ENV = 'production';
+  await expect(cachedPolicies()).rejects.toMatchObject({ status: 503 });
+  process.env.ACCEPTTHIS_SIGNUP_POLICIES = 'terms,acceptable';
+  await expect(publishedPolicies()).resolves.toEqual([policy, { kind: 'acceptable', version: 1 }]);
 });
 
 it('returns only the configured published editions for this site', async () => {

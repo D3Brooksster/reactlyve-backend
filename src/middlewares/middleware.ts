@@ -4,6 +4,7 @@ import crypto from 'crypto';
 import { AppUser } from '../entity/User'; // Import kept for type assertions
 import { query } from '../config/database.config';
 import { policyReview } from '../utils/agreements';
+import { clearApproval, readApproval, saveApproval, signupCookie } from '../utils/signupApproval';
 // AuthenticatedRequest import removed
 
 // Global Express Request augmentation removed, will be handled by src/types/express.d.ts
@@ -21,7 +22,10 @@ export const requireSession = async (req: Request, res: Response, next: NextFunc
     return res.status(401).json({ error: 'Authentication required' });
   }
   try {
-    const payload = jwt.verify(token, process.env.JWT_SECRET!) as { id: string };
+    const payload = jwt.verify(token, process.env.JWT_SECRET!);
+    if (typeof payload === 'string' || !payload.id) {
+      return res.status(401).json({ error: 'Invalid session' });
+    }
     // Optionally fetch full user
     const { rows } = await query('SELECT * FROM users WHERE id = $1', [payload.id]);
     if (!rows.length) return res.status(401).json({ error: 'User not found' });
@@ -65,6 +69,12 @@ export const requireAdminRole = (req: Request, res: Response, next: NextFunction
 
 export const setOAuthStateCookie = (req: Request, res: Response, next: NextFunction) => {
   const state = crypto.randomBytes(16).toString('hex');
+  // Each launch replaces the previous attempt. Never attach a saved decision
+  // to a combined sign-in or to a different tab's Google navigation.
+  res.clearCookie('pending_signup', signupCookie);
+  const approved = readApproval(req, 'launch', req.query.signup);
+  if (approved.length) saveApproval(res, 'oauth', state, approved);
+  else clearApproval(res);
   const cookieOptions: CookieOptions = {
     httpOnly: true,
     sameSite: 'lax',
@@ -93,5 +103,7 @@ export const verifyOAuthState = (req: Request, res: Response, next: NextFunction
     cookieOptions.secure = true;
   }
   res.clearCookie('oauth_state', cookieOptions);
+  // Consume the launch even if the user cancels Google or Passport fails.
+  clearApproval(res);
   next();
 };

@@ -29,7 +29,7 @@ versions and mandatory agreement settings in place.
 | `ACCEPTTHIS_SIGNUP_TOKEN_EXPIRES_AT` | Temporary. Actual expiry of that token as UTC `YYYY-MM-DDTHH:mm:00Z` or 13-digit epoch milliseconds. Use the expiry, not the renewal date. |
 | `ACCEPTTHIS_ROTATION_PUBLIC_JWK` | Required for automatic delivery. Pin the site's public P-256 JWK as a single JSON object from AcceptThis. Leave unset until available. No private key or JWKS wrapper. |
 | `FRONTEND_URL`, `NODE_ENV` | Retain `https://reactlyve.com` and `production`. |
-| `ACCEPTTHIS_SIGNUP_POLICIES` | Keep the current required policy list (`terms` or `terms,acceptable`). Unset skips the pending signup page, including marketing. |
+| `ACCEPTTHIS_SIGNUP_POLICIES` | Verify `terms,acceptable` for production. An absent or incomplete list pauses new accounts and protected actions. Only explicit development and test modes support the older unset or Terms-only options. |
 | `DATABASE_HOST`, `DATABASE_PORT`, `DATABASE_NAME`, `DATABASE_USER`, `DATABASE_PASSWORD` | Existing private PostgreSQL connection. Retain existing Google, JWT and other application settings. |
 
 4. Save the backend settings and deploy the upgraded code. Build with
@@ -106,6 +106,11 @@ curl -i -X POST -H 'Content-Type: application/json' --data '{}' https://reactlyv
 
 ## Verify signup
 
+- Verify Terms of Use and Acceptable Use Policy in the main English edition.
+  Check that **Create account** offers two independent empty boxes. Google
+  sign-in alone records no agreement. After Google, only outstanding or
+  changed versions and linking modes need another decision. Cancelled attempts
+  and returning sign-ins must discard the pre-Google choices.
 - On a fresh Google signup the two supported email choices start unchecked.
   With neither selected, there is no marketing submission. Cancellation,
   policy review and returning sign-in never submit new marketing choices.

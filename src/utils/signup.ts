@@ -6,6 +6,7 @@ import { BASE_PLANS, FIXED_RESET_DATE } from '../plans';
 import { confirmPolicy, Policy, Receipt, samePolicy, signupEnabled, SignupError } from './acceptThis';
 import { inTransaction } from './transaction';
 import type { GoogleAuthority } from './googleEmail';
+import { signupLifetime } from './signupApproval';
 
 type Identity = { google_id: string; email: string; name: string; picture?: string };
 type PendingProfile = Identity & {
@@ -13,7 +14,6 @@ type PendingProfile = Identity & {
   marketing_form?: unknown;
 };
 
-export const signupLifetime = 10 * 60 * 1000;
 export const signupHash = (token: string) => createHash('sha256').update(token).digest('hex');
 
 async function createAccount(

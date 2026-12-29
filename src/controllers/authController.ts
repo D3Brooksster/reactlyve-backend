@@ -1,9 +1,11 @@
+import { randomBytes, randomUUID } from 'node:crypto';
 import { CookieOptions, Request, Response } from 'express';
 import jwt from 'jsonwebtoken';
 import { query } from '../config/database.config';
-import { Policy, publishedPolicies, publishedSubscription, signupEnabled, SignupError } from '../utils/acceptThis';
+import { Policy, publishedPolicies, publishedSubscription, Receipt, samePolicy, signupEnabled, SignupError } from '../utils/acceptThis';
 import { accountReference, outstanding, updateAgreements } from '../utils/agreements';
-import { completeSignup, expiredSignup, signupHash, signupLifetime } from '../utils/signup';
+import { completeSignup, expiredSignup, signupHash } from '../utils/signup';
+import { clearApproval, readApproval, saveApproval, signupCookie, signupLifetime } from '../utils/signupApproval';
 import { loadSignupForm, submitSignupConsent } from '../utils/signupConsent';
 import { planDetails } from '../plans';
 import { AppUser } from '../entity/User'; // Changed User to AppUser
@@ -24,10 +26,10 @@ export const generateToken = (user: AppUser):string => { // Changed User to AppU
 const cookie: CookieOptions = {
   httpOnly: true, sameSite: 'lax', secure: process.env.NODE_ENV === 'production',
 };
-const pendingCookie = { ...cookie, path: '/api/auth' };
 
 function startSession(res: Response, user: AppUser) {
-  res.clearCookie('pending_signup', pendingCookie);
+  res.clearCookie('pending_signup', signupCookie);
+  clearApproval(res);
   res.cookie('token', generateToken(user), { ...cookie, maxAge: 7 * 864e5 });
 }
 
@@ -36,7 +38,11 @@ export const googleCallback = (req: Request, res: Response) => {
   const frontend = new URL(process.env.FRONTEND_URL!).origin;
   if ('pendingSignup' in user) {
     res.clearCookie('token', cookie);
-    res.cookie('pending_signup', user.pendingSignup, { ...pendingCookie, maxAge: signupLifetime });
+    res.cookie('pending_signup', user.pendingSignup, { ...signupCookie, maxAge: signupLifetime });
+    // Passport has verified this state. Carry forward only explicit decisions
+    // from this launch and bind them to this new, single-use pending identity.
+    const approved = readApproval(req, 'oauth', req.query?.state);
+    if (approved.length) saveApproval(res, 'pending', signupHash(user.pendingSignup), approved);
     res.redirect(frontend + '/signup');
     return;
   }
@@ -81,15 +87,32 @@ function validateAgreements(req: Request, challenge: string, policies: Policy[])
   }
 }
 
+export const prepareSignup = policyRoute(async (req, res) => {
+  const policies = await publishedPolicies();
+  if (req.method === 'GET') {
+    const challenge = randomUUID();
+    res.cookie('signup_challenge', challenge, { ...signupCookie, maxAge: signupLifetime });
+    res.json({ challenge, policies });
+    return;
+  }
+  const challenge = req.cookies?.signup_challenge;
+  if (typeof challenge !== 'string' || !challenge) throw new SignupError(409, 'Refresh the signup form.');
+  validateAgreements(req, challenge, policies);
+  const attempt = randomBytes(16).toString('hex');
+  res.clearCookie('signup_challenge', signupCookie);
+  saveApproval(res, 'launch', attempt, policies);
+  res.json({ success: true, attempt });
+});
+
 async function pendingSignup(req: Request) {
   const token = req.cookies?.pending_signup;
   if (typeof token !== 'string' || !/^[a-f0-9]{64}$/.test(token)) throw expiredSignup();
   const hash = signupHash(token);
   const { rows: [pending] } = await query(
-    'SELECT reference FROM pending_signups WHERE token_hash = $1 AND expires_at > NOW()', [hash]
+    'SELECT reference, receipts FROM pending_signups WHERE token_hash = $1 AND expires_at > NOW()', [hash]
   );
   if (!pending) throw expiredSignup();
-  return { hash, challenge: pending.reference as string };
+  return { hash, challenge: pending.reference as string, receipts: (pending.receipts ?? []) as Receipt[] };
 }
 
 export const signupPreferences = policyRoute(async (req, res) => {
@@ -115,22 +138,32 @@ export const signupPreferences = policyRoute(async (req, res) => {
 });
 
 export const signup = policyRoute(async (req, res) => {
-  const { hash, challenge } = await pendingSignup(req);
+  const { hash, challenge, receipts } = await pendingSignup(req);
   if (req.method === 'DELETE') {
     if (req.body?.challenge !== undefined && req.body.challenge !== challenge) {
       throw new SignupError(409, 'Signup changed. Refresh the page.');
     }
     await query('DELETE FROM pending_signups WHERE token_hash = $1', [hash]);
-    res.clearCookie('pending_signup', pendingCookie);
+    res.clearCookie('pending_signup', signupCookie);
+    clearApproval(res);
     res.status(200).json({ success: true });
     return;
   }
+  const policies = await publishedPolicies();
+  const earlier = [...readApproval(req, 'pending', hash), ...receipts];
+  const approved = policies.filter(policy => earlier.some(entry => samePolicy(entry, policy)));
+  const due = policies.filter(policy => !approved.includes(policy));
   if (req.method === 'GET') {
-    res.status(200).json({ policies: await publishedPolicies(), challenge });
+    res.status(200).json({ policies: due, challenge, ...(approved.length && { approved }) });
     return;
   }
-  const policies = await publishedPolicies();
-  validateAgreements(req, challenge, policies);
+  // A retry can include the original full submission or just outstanding
+  // decisions after a refresh. The final transaction always requires all receipts.
+  const full = req.body?.agreements?.length === policies.length;
+  if (!full && earlier.length && req.body?.agreements?.length !== due.length) {
+    throw new SignupError(409, 'Policies changed. Review them again.');
+  }
+  validateAgreements(req, challenge, full ? policies : due);
   // The pending row can be consumed exactly once. Only the transaction that
   // committed account creation may send this opt-in, outside the transaction.
   const { user, authoritative, marketingForm } = await completeSignup(hash, challenge, policies);
@@ -183,7 +216,10 @@ export const subscriptionAgreement = policyRoute(async (req, res) => {
 });
 
 export const logout = (req: Request, res: Response) => {
-  res.clearCookie('pending_signup', pendingCookie);
+  res.clearCookie('pending_signup', signupCookie);
+  res.clearCookie('signup_challenge', signupCookie);
+  res.clearCookie('oauth_state', cookie);
+  clearApproval(res);
   res.clearCookie('token', cookie);
   res.status(200).json({ message: 'Logged out successfully' });
 };
