@@ -56,8 +56,24 @@ jobs:
           # This will handover control about PR rejection to the GitHub side
           max-allowed-issues: 2147483647
 
-      # Upload the SARIF file generated in the previous step
+      # Codacy can emit multiple runs for one tool. GitHub requires unique
+      # categories, including a trailing slash before the optional run ID.
+      - name: Assign a category to each Codacy SARIF run
+        run: |
+          node <<'NODE'
+          const fs = require('node:fs');
+          const report = JSON.parse(fs.readFileSync('results.sarif', 'utf8'));
+          const counts = new Map();
+          for (const run of report.runs) {
+            const name = run.tool.driver.name.toLowerCase().replace(/[^a-z0-9]+/g, '-');
+            const index = (counts.get(name) || 0) + 1;
+            counts.set(name, index);
+            run.automationDetails = { ...run.automationDetails, id: 'codacy/' + name + '/' + index + '/' };
+          }
+          fs.writeFileSync('categorized.sarif', JSON.stringify(report));
+          NODE
+
       - name: Upload SARIF results file
         uses: github/codeql-action/upload-sarif@v4
         with:
-          sarif_file: results.sarif
+          sarif_file: categorized.sarif
