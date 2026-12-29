@@ -32,7 +32,7 @@ This is the backend service for the Reactlyve application, providing API endpoin
 
 ### Prerequisites
 
-*   Node.js (LTS version recommended, e.g., v18.x or v20.x)
+*   Node.js 22.24.0 (the version specified in `package.json`)
 *   PostgreSQL (e.g., version 12 or higher)
 *   A Cloudinary account for media storage.
 
@@ -94,6 +94,7 @@ Create a `.env` file in the root directory of the project and populate it with t
 PORT=3000
 NODE_ENV=development # or 'production'
 FRONTEND_URL=http://localhost:3001 # URL of your frontend application for CORS and redirects
+MESSAGE_PASSCODE_ENCRYPTION_KEY= # Required. Supply a stable, random 32-byte key encoded in base64.
 CSP_FRAME_ANCESTORS='none' # Allowed origins for framing. Use 'none' to disallow
 
 # Administrative Accounts
@@ -138,6 +139,31 @@ JWT_EXPIRES_IN=1h # Token expiry, e.g., 1h or 7d
 ```
 
 **Note:** Ensure `GOOGLE_CALLBACK_URL` matches the redirect URI configured in your Google Cloud Console for the OAuth client.
+
+### Browser access and message protection
+
+Set `FRONTEND_URL` to the trusted web application URL. The API allows
+credentialed browser requests from that exact origin. Cookie-authenticated
+writes must include the origin. Google sign-in navigations and signed provider
+callbacks keep their own checks.
+
+Generate `MESSAGE_PASSCODE_ENCRYPTION_KEY` once per environment using 32 random
+bytes in standard base64. Store it as a secret outside PostgreSQL and share the
+same key across replicas. Back it up securely with your recovery credentials.
+Losing the key makes protected codes unrecoverable. Changing it requires
+re-encrypting existing values first.
+
+The sender can still retrieve a code from the message detail page. Lists return
+`hasPasscode`. New codes use authenticated encryption and live only on the
+message. Two minutes after startup, the API migrates legacy codes in locked
+batches and clears redundant link copies. Use a version that understands the
+encrypted format when rolling back. Old database backups may still contain
+readable codes.
+
+PostgreSQL shares retry limits across API instances. Failure records expire
+after 15 idle minutes. Guest reaction and reply uploads share two slots per
+process with a 50 MiB file limit. A busy instance returns HTTP 429 with a
+`Retry-After` header.
 
 ### Configuring AcceptThis policy review
 

@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { readPasscode, sealPasscode } from '../utils/messagePasscodes';
 import type { Request, Response } from 'express';
 import pool, { query } from '../config/database.config';
 import { deleteFromCloudinary, uploadVideoToCloudinary } from '../utils/cloudinaryUtils';
@@ -85,7 +86,22 @@ describe('message sends', () => {
     expect(res.status).toHaveBeenCalledWith(201);
     expect(res.json).toHaveBeenCalledWith(expect.objectContaining({ singleUseOnly: true, onetime: true }));
     expect(tx.mock.calls.find(([sql]) => sql.includes('INSERT INTO messages'))?.[1][12]).toBe(true);
-    expect(tx.mock.calls.find(([sql]) => sql.includes('INSERT INTO message_links'))?.[1][3]).toBe(true);
+    expect(tx.mock.calls.find(([sql]) => sql.includes('INSERT INTO message_links'))?.[1][2]).toBe(true);
+  });
+
+  it('encrypts the code once and omits it from the link insert', async () => {
+    setup();
+    process.env.MESSAGE_PASSCODE_ENCRYPTION_KEY = Buffer.alloc(32, 1).toString('base64');
+    const req = request();
+    req.body.passcode = 'secret for a link';
+    const res = await send(req);
+    expect(res.status).toHaveBeenCalledWith(201);
+    const args = tx.mock.calls.find(([sql]) => sql.includes('INSERT INTO messages'))![1];
+    expect(args).not.toContain(req.body.passcode);
+    expect(readPasscode({ id: args[15], passcode: args[3], passcode_encrypted: true })).toBe(req.body.passcode);
+    const link = tx.mock.calls.find(([sql]) => sql.includes('INSERT INTO message_links'))!;
+    expect(link[0]).not.toContain('passcode');
+    expect(link[1]).not.toContain(req.body.passcode);
   });
 
   it('checks the locked quota even when the request snapshot has one slot left', async () => {
@@ -129,7 +145,7 @@ describe('message sends', () => {
     const res = await send(occasionRequest());
     expect(res.status).toHaveBeenCalledWith(201);
     expect(res.json).toHaveBeenCalledWith(expect.objectContaining({ specialOccasion: true, maxReactionsAllowed: 10 }));
-    expect(tx.mock.calls.find(([sql]) => sql.includes('INSERT INTO messages'))?.[1].slice(13)).toEqual([0, key]);
+    expect(tx.mock.calls.find(([sql]) => sql.includes('INSERT INTO messages'))?.[1].slice(13, 15)).toEqual([0, key]);
     expect(tx).toHaveBeenCalledWith(expect.stringContaining('special_occasion_credits - 1'), ['u']);
     expect(tx.mock.calls.some(([sql]) => sql.includes('SET current_messages_this_month'))).toBe(false);
     expect(tx).toHaveBeenLastCalledWith('COMMIT');
@@ -171,8 +187,10 @@ describe('message sends', () => {
   });
 
   it('returns the first link on retry after the credit was spent without uploading again', async () => {
-    read.mockResolvedValueOnce(rows(saved));
+    process.env.MESSAGE_PASSCODE_ENCRYPTION_KEY = Buffer.alloc(32, 1).toString('base64');
+    read.mockResolvedValueOnce(rows({ ...saved, passcode: sealPasscode(saved.id, 'a code'), passcode_encrypted: true }));
     const req = occasionRequest();
+    req.body.passcode = 'a code';
     Object.assign(req.user!, { special_occasion_credits: 0 });
     const res = await send(req);
     expect(read).toHaveBeenCalledWith(expect.stringContaining('m.senderid = $1 AND m.special_occasion_request_id = $2'), ['u', key]);

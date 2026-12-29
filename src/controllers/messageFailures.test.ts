@@ -299,8 +299,10 @@ describe('one-time reaction initialization', () => {
   });
 
   it('rejects a missing passcode even when a valid link is supplied', async () => {
+    process.env.JWT_SECRET = 'test-only';
     tx.mockImplementation(async (sql: string) => {
-      if (sql.includes('FROM messages')) return rows({ senderid: 'u', passcode: 'pin' });
+      if (sql.includes('FROM messages')) return rows({ id: 'm', senderid: 'u', passcode: 'pin' });
+      if (sql.includes('passcode_attempt_delay')) return rows({ delay: 0 });
       if (sql.includes('FROM message_links')) return rows({ onetime: true });
       return written;
     });

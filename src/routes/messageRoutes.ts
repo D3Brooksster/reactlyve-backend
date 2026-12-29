@@ -24,7 +24,7 @@ import {
   deleteMessageLink
 } from '../controllers/messageController';
 import { requireAuth } from '../middlewares/middleware';
-import multer from 'multer';
+import { guestVideoUpload } from '../middlewares/guestVideoUpload';
 import { v2 as cloudinary } from 'cloudinary';
 // Readable import removed as functions using it are moved
 
@@ -36,34 +36,6 @@ cloudinary.config({
   api_key: process.env.CLOUDINARY_API_KEY!,
   api_secret: process.env.CLOUDINARY_API_SECRET!,
 });
-
-// === Multer setup for video uploads ===
-const upload = multer({
-  storage: multer.memoryStorage(),
-  limits: { fileSize: 50 * 1024 * 1024 },
-  fileFilter: (req, file, cb) => {
-    if (file.mimetype.startsWith('video/')) {
-      cb(null, true);
-    } else {
-      cb(new Error('Only video files are allowed!') as any, false);
-    }
-  }
-});
-
-// Multer setup for reply media (video only)
-const replyUpload = multer({
-  storage: multer.memoryStorage(),
-  limits: { fileSize: 50 * 1024 * 1024 },
-  fileFilter: (req, file, cb) => {
-    if (file.mimetype.startsWith('video/')) {
-      cb(null, true);
-    } else {
-      cb(new Error('Only video files are allowed!') as any, false);
-    }
-  }
-});
-
-// Cloudinary utility functions uploadVideoToCloudinary and uploadToCloudinarymedia moved to utils/cloudinaryUtils.ts
 
 // === Routes ===
 
@@ -77,10 +49,10 @@ router.post('/messages/:id/links', requireAuth, createMessageLink);
 router.get('/messages/:id/links', requireAuth, getMessageLinks);
 router.delete('/messages/links/:linkId', requireAuth, deleteMessageLink);
 router.post('/reactions/init/:messageId', initReaction);
-router.put('/reactions/:reactionId/video', upload.single('video'), uploadReactionVideo);
+router.put('/reactions/:reactionId/video', guestVideoUpload('video', uploadReactionVideo));
 router.get('/reactions/message/:messageId', requireAuth, getReactionsByMessageId);
 router.post('/reactions/:id/reply', recordTextReply);
-router.post('/reactions/:id/reply/media', replyUpload.single('media'), recordMediaReply);
+router.post('/reactions/:id/reply/media', guestVideoUpload('media', recordMediaReply));
 router.delete('/messages/:id/delete', requireAuth, deleteMessageAndReaction);
 router.get('/reactions/:id', requireAuth, getReactionById);
 router.delete('/reactions/:reactionId/delete', requireAuth, deleteReactionById);

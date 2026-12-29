@@ -65,6 +65,8 @@ jest.mock('express', () => {
 describe('Cron job scheduling in src/index.ts', () => {
   beforeEach(() => {
     jest.clearAllMocks();
+    process.env.FRONTEND_URL = 'https://app.example.test';
+    process.env.MESSAGE_PASSCODE_ENCRYPTION_KEY = Buffer.alloc(32, 1).toString('base64');
     // Reset NODE_ENV if it affects execution path; assuming 'development' or 'production'
     // process.env.NODE_ENV = 'development'; 
   });
@@ -83,6 +85,24 @@ describe('Cron job scheduling in src/index.ts', () => {
       expect(mockPrepare).toHaveBeenCalledWith(expect.stringContaining('pending_signups'));
       expect(mockPrepare).toHaveBeenCalledWith(expect.stringContaining('google_email_evidence'));
       expect(mockPrepare).toHaveBeenCalledWith(expect.stringContaining('marketing_form'));
+      expect(mockPrepare).toHaveBeenCalledWith(expect.stringContaining('passcode_attempt_delay'));
+      expect(mockPrepare).toHaveBeenCalledWith(expect.stringContaining('passcode_encrypted'));
+      expect(mockAppListen).not.toHaveBeenCalled();
+      expect(mockEnd).toHaveBeenCalledTimes(1);
+      expect(process.exitCode).toBe(1);
+    } finally {
+      process.exitCode = previous;
+      log.mockRestore();
+    }
+  });
+
+  test('refuses to serve messages without the encryption key', async () => {
+    const previous = process.exitCode;
+    const log = jest.spyOn(console, 'error').mockImplementation(() => {});
+    delete process.env.MESSAGE_PASSCODE_ENCRYPTION_KEY;
+    try {
+      await jest.isolateModulesAsync(async () => { await import('./index'); });
+      await new Promise(resolve => setImmediate(resolve));
       expect(mockAppListen).not.toHaveBeenCalled();
       expect(mockEnd).toHaveBeenCalledTimes(1);
       expect(process.exitCode).toBe(1);
@@ -101,6 +121,7 @@ describe('Cron job scheduling in src/index.ts', () => {
     });
 
     // Check that app.listen was called, which triggers the cron scheduling
+    await new Promise(resolve => setImmediate(resolve));
     expect(mockAppListen).toHaveBeenCalled();
 
     // Verify cron.schedule was called
@@ -127,6 +148,7 @@ describe('Cron job scheduling in src/index.ts', () => {
       await import('./index');
     });
     
+    await new Promise(resolve => setImmediate(resolve));
     const consoleErrorSpy = jest.spyOn(console, 'error').mockImplementation(() => {});
     (deleteInactiveAccounts as jest.Mock).mockRejectedValueOnce(new Error('Test job error'));
 

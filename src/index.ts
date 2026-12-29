@@ -2,7 +2,8 @@ import "dotenv/config";
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import express, { NextFunction, Request, Response } from "express";
-import cors from "cors";
+import { browserAccess } from './middlewares/browserAccess';
+import { checkPasscodeKey, schedulePasscodeMigration } from './utils/messagePasscodes';
 import cookieParser from "cookie-parser";
 import { startMediaCleanup } from './jobs/mediaCleanup';
 import pool from './config/database.config';
@@ -41,18 +42,10 @@ app.use('/api', (_req, res, next) => {
 
 // Cloudinary signs the exact request bytes, so its route must run before express.json().
 app.use('/api/webhooks', webhookRoutes);
-app.use(express.json());
 app.use(cookieParser());
-
+app.use('/api', browserAccess(process.env.FRONTEND_URL!));
+app.use(express.json());
 app.use(express.urlencoded({ extended: true }));
-
-app.use(
-  cors({
-    origin: true,
-    credentials: true,
-    exposedHeaders: ['Retry-After'],
-  })
-);
 
 // Set Content Security Policy to control framing
 app.use((_, res, next) => {
@@ -64,7 +57,7 @@ app.use((_, res, next) => {
 app.use(passport.initialize());
 
 app.use((req, res, next) => {
-  log('Incoming request:', req.method, req.originalUrl);
+  log('Incoming request:', req.method);
   next();
 });
 
@@ -91,11 +84,14 @@ function onListening() {
 
   startMediaCleanup();
   startAcceptThisTokenMaintenance();
+  schedulePasscodeMigration();
 
   // Expiry is checked on every request, even between cleanup runs.
   setInterval(() => {
     pool.query('DELETE FROM pending_signups WHERE expires_at <= NOW()')
       .catch(() => console.error('Could not remove expired signups.'));
+    pool.query('DELETE FROM passcode_attempts WHERE expires_at <= NOW()')
+      .catch(() => console.error('Could not remove expired passcode attempts.'));
   }, 60_000).unref();
 
   // Schedule the inactive account cleanup job
@@ -121,9 +117,11 @@ const migrations = [
   '202612252200_signup_agreements.sql',
   '202612281100_signup_consent.sql',
   '202612281200_acceptthis_tokens.sql',
+  '202612291200_passcode_attempts.sql',
+  '202612291215_message_passcodes.sql',
 ];
 const prepareMessages = migrations.map(file => readFileSync(join(__dirname, '../migrations', file), 'utf8'));
-pool.query(prepareMessages.join('\n')).then(() => {
+pool.query(prepareMessages.join('\n')).then(checkPasscodeKey).then(() => {
   const server = app.listen(PORT, onListening);
   server.setTimeout(300000);
 }).catch(async error => {

@@ -7,6 +7,7 @@ import { v2 as cloudinary } from 'cloudinary';
 import { query } from '../config/database.config';
 import { inTransaction } from '../utils/transaction';
 import { checkMessagePasscode } from '../utils/passcodeAttempts';
+import { readPasscode, sealPasscode } from '../utils/messagePasscodes';
 import crypto from 'crypto';
 import "dotenv/config";
 import { AppUser } from '../entity/User'; // Changed User to AppUser
@@ -205,6 +206,9 @@ export const sendMessage = (req: Request, res: Response) => {
     const singleUseOnly = req.body?.singleUseOnly === 'true' || req.body?.singleUseOnly === true;
     const onetime = singleUseOnly || req.body?.onetime === 'true' || req.body?.onetime === true;
     try {
+      if (passcode != null && typeof passcode !== 'string') {
+        throw new WriteRejected(400, 'Invalid passcode.');
+      }
       if (special) {
         if (typeof specialOccasionRequestId !== 'string' ||
             !/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(specialOccasionRequestId)) {
@@ -238,7 +242,7 @@ export const sendMessage = (req: Request, res: Response) => {
         // An idempotent retry must not issue another link or restore a revoked one.
         if (!visibleShareableLink(existing.shareablelink) || existing.original_onetime !== onetime ||
             (onetime && existing.original_viewed) || existing.single_use_only !== singleUseOnly ||
-            existing.content !== content || existing.passcode !== (passcode || null) ||
+            existing.content !== content || readPasscode(existing) !== (passcode || null) ||
             Number(existing.reaction_length) !== validatedReactionLength || existing.mediatype !== mediaType ||
             Number(existing.media_size) !== Number(mediaSize)) {
           throw new WriteRejected(409, 'This Special Occasion message was already created. Check your dashboard.');
@@ -352,22 +356,23 @@ export const sendMessage = (req: Request, res: Response) => {
           throw new WriteRejected(403, 'Message limit reached.');
         }
 
+        const messageId = crypto.randomUUID();
         const { rows: [created] } = await client.query(
           `INSERT INTO messages (senderid, content, imageurl, passcode, shareablelink, mediatype, reaction_length,
                                 media_size, max_reactions_allowed, moderation_status, moderation_details, original_imageurl,
-                                single_use_only, special_occasion_reactions_used, special_occasion_request_id)
-           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15) RETURNING *`,
-          [senderId, content, mediaUrl, passcode || null, shareableLink, mediaType, validatedReactionLength,
+                                single_use_only, special_occasion_reactions_used, special_occasion_request_id, id, passcode_encrypted)
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $4::text IS NOT NULL) RETURNING *`,
+          [senderId, content, mediaUrl, sealPasscode(messageId, passcode), shareableLink, mediaType, validatedReactionLength,
            mediaSize, special ? SPECIAL_OCCASION_REACTIONS : sender.max_reactions_per_message ?? null,
            moderationStatus, moderationDetails, originalUrl, singleUseOnly,
-           special ? 0 : null, special ? specialOccasionRequestId : null]
+           special ? 0 : null, special ? specialOccasionRequestId : null, messageId]
         );
         if (!created?.id) throw new Error('Message insert returned no ID');
 
         const link = await client.query(
-          `INSERT INTO message_links (message_id, link_id, passcode, onetime)
-           VALUES ($1, $2, $3, $4)`,
-          [created.id, linkId, passcode || null, onetime]
+          `INSERT INTO message_links (message_id, link_id, onetime)
+           VALUES ($1, $2, $3)`,
+          [created.id, linkId, onetime]
         );
         if (link.rowCount !== 1) throw new Error('Message link insert failed');
         const usage = special ? await client.query(
@@ -445,7 +450,8 @@ export const getAllMessages = async (req: Request, res: Response): Promise<void>
 
         // Fetch messages
         const { rows: messages } = await query(
-          `SELECT id, content, imageurl, mediatype, shareablelink, passcode, single_use_only, createdat, updatedat, reaction_length, media_size,
+          `SELECT id, content, imageurl, mediatype, shareablelink, NULLIF(passcode, '') IS NOT NULL AS "hasPasscode",
+                  single_use_only, createdat, updatedat, reaction_length, media_size,
                   max_reactions_allowed, special_occasion_reactions_used
            FROM messages
            WHERE senderid = $1
@@ -594,8 +600,10 @@ export const getMessageById = async (req: Request, res: Response): Promise<void>
       ? buildFilename(message.content, null, 'message', message.createdat, message.imageurl)
       : null;
 
+    const { passcode_encrypted, passcode, ...details } = message;
     res.status(200).json({
-      ...message,
+      ...details,
+      passcode: readPasscode(message),
       singleUseOnly: message.single_use_only,
       viewed: reactions_used > 0,
       shareablelink: message.single_use_only ? null : visibleShareableLink(message.shareablelink),
@@ -668,8 +676,14 @@ export const updateMessage = async (req: Request, res: Response): Promise<void> 
     let paramIndex = 1;
 
     if (passcode !== undefined) {
+      if (passcode !== null && typeof passcode !== 'string') {
+        res.status(400).json({ error: 'Invalid passcode.' });
+        return;
+      }
       updateFields.push(`passcode = $${paramIndex++}`);
-      queryParams.push(passcode === null ? null : passcode);
+      queryParams.push(sealPasscode(message.id, passcode));
+      updateFields.push(`passcode_encrypted = $${paramIndex++}`);
+      queryParams.push(Boolean(passcode));
     }
 
     if (validatedReactionLength !== undefined) {
@@ -692,10 +706,6 @@ export const updateMessage = async (req: Request, res: Response): Promise<void> 
     const updateRes = await query(updateQuery, queryParams);
     const updatedRows = updateRes.rows;
 
-    if (updatedRows.length > 0 && passcode !== undefined) {
-      await query('UPDATE message_links SET passcode = $1 WHERE message_id = $2', [passcode === null ? null : passcode, id]);
-    }
-
     if (updatedRows.length === 0) {
       // This could happen if the senderid condition fails despite earlier checks (e.g., race condition or if the message was deleted)
       // Or if the ID itself was not found in this atomic operation.
@@ -714,7 +724,7 @@ export const updateMessage = async (req: Request, res: Response): Promise<void> 
       mediaSize: updatedMessage.media_size,
       singleUseOnly: updatedMessage.single_use_only,
       shareableLink: updatedMessage.single_use_only ? null : visibleShareableLink(updatedMessage.shareablelink),
-      passcode: updatedMessage.passcode,
+      passcode: readPasscode(updatedMessage),
       reactionLength: updatedMessage.reaction_length,
       createdAt: new Date(updatedMessage.createdat).toISOString(),
       updatedAt: new Date(updatedMessage.updatedat).toISOString(),
@@ -768,10 +778,10 @@ export const createMessageLink = async (req: Request, res: Response): Promise<vo
   const requestId = idempotencyKey ?? crypto.randomUUID();
   const generated = generateShareableLink();
   const inserted = await query(
-    `INSERT INTO message_links (id, message_id, link_id, passcode, onetime)
-     VALUES ($1, $2, $3, $4, $5)
+    `INSERT INTO message_links (id, message_id, link_id, onetime)
+     VALUES ($1, $2, $3, $4)
      ON CONFLICT (id) DO NOTHING RETURNING link_id`,
-    [requestId, message.id, generated.id, message.passcode, onetime]
+    [requestId, message.id, generated.id, onetime]
   );
   if (inserted.rowCount) {
     res.status(201).json({ ...generated, onetime });
@@ -1082,7 +1092,7 @@ export const getMessageByShareableLink = async (req: Request, res: Response): Pr
       res.status(410).json({ error: 'Link expired' });
       return;
     }
-    const hasPasscode = !!message.passcode;
+    const hasPasscode = message.passcode_encrypted || !!message.passcode;
 
     if (hasPasscode) {
       res.status(200).json({
@@ -1162,7 +1172,7 @@ export const verifyMessagePasscode = async (req: Request, res: Response): Promis
       res.status(410).json({ error: 'Link expired' });
       return;
     }
-    const rejection = checkMessagePasscode(req, message.id, message.passcode);
+    const rejection = await checkMessagePasscode(req, message.id, readPasscode(message));
     if (rejection) {
       sendPasscodeResult(res, rejection);
       return;
@@ -1528,7 +1538,7 @@ export const initReaction = async (req: Request, res: Response): Promise<void> =
     const result = await inTransaction(async client => {
       // Serialize link redemption and quota checks for this message.
       const { rows: [message] } = await client.query(
-        `SELECT senderid, max_reactions_allowed, shareablelink, single_use_only, passcode, special_occasion_reactions_used, id
+        `SELECT senderid, max_reactions_allowed, shareablelink, single_use_only, passcode, passcode_encrypted, special_occasion_reactions_used, id
          FROM messages WHERE id = $1 FOR UPDATE`,
         [messageId]
       );
@@ -1543,8 +1553,8 @@ export const initReaction = async (req: Request, res: Response): Promise<void> =
       if ((!link && !legacy) || (message.single_use_only && !link?.onetime)) {
         return { status: 404, body: { error: 'Link not found' } };
       }
-      if (message.passcode) {
-        const rejection = checkMessagePasscode(req, message.id, message.passcode);
+      if (message.passcode_encrypted || message.passcode) {
+        const rejection = await checkMessagePasscode(req, message.id, readPasscode(message), client);
         if (rejection) return rejection;
       }
 
