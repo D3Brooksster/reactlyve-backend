@@ -1,6 +1,15 @@
 import type { Profile } from 'passport-google-oauth20';
+import { createHmac } from 'node:crypto';
+import type { AppUser } from '../entity/User';
 
 export type GoogleAuthority = 'gmail' | 'workspace';
+
+// Bind a short-lived proof inside an existing signed session to the exact
+// identity Google verified. Do not copy the address or Google ID into the JWT.
+export function googleSessionProof(user: AppUser) {
+  return createHmac('sha256', process.env.JWT_SECRET!)
+    .update(JSON.stringify(['verified-google-email', user.id, user.google_id, user.email])).digest('hex');
+}
 
 // Passport obtains UserInfo directly from Google with the server's OAuth
 // access token. Never apply this check to claims supplied by the client.

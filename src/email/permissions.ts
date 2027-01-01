@@ -50,14 +50,14 @@ export function reminderConfig() {
 // Charge before every request, including failures, without caching any grants.
 export class PermissionDeferred extends Error {}
 
-async function reservePermissionCheck() {
+async function reservePermissionCheck(reporting: boolean) {
   const result = await query(`
     UPDATE reminder_permission_budget
     SET checks = CASE WHEN bucket = date_trunc('hour', now(), 'UTC') THEN checks + 1 ELSE 1 END,
         bucket = date_trunc('hour', now(), 'UTC')
-    WHERE (bucket < date_trunc('hour', now(), 'UTC') OR checks < 600)
+    WHERE (bucket < date_trunc('hour', now(), 'UTC') OR checks < $1)
       AND (paused_until IS NULL OR paused_until <= now())
-    RETURNING checks`);
+    RETURNING checks`, [reporting ? 120 : 600]);
   if (!result.rows.length) throw new PermissionDeferred();
 }
 
@@ -71,13 +71,12 @@ async function backOff(retry: string | null) {
     [Number.isFinite(until.getTime()) ? until.toISOString() : null]);
 }
 
-// Never cache a grant or infer one from a signup receipt, a campaign subscription
-// or an unchecked form. Only the reviewed, dedicated reminders purpose qualifies.
-export async function reminderPermission(email: string, createdAt: number, latestGrant: number) {
+// A verified negative answer is distinct from an unavailable service. It may
+// reflect a withdrawal or expiry, and never permits overwriting a prior choice.
+export async function currentReminderDecision(email: string, reporting = false) {
   const settings = reminderConfig();
-  if (!settings || !allowedRecipient(email) || !Number.isSafeInteger(createdAt) ||
-      !Number.isSafeInteger(latestGrant) || createdAt <= 0 || createdAt > latestGrant) return null;
-  await reservePermissionCheck();
+  if (!settings || !allowedRecipient(email)) return null;
+  await reservePermissionCheck(reporting);
   let response: Response;
   try {
     response = await fetch(`https://api.acceptthis.co.uk/v1/permissions/${acceptThisSite}`, {
@@ -99,12 +98,26 @@ export async function reminderPermission(email: string, createdAt: number, lates
       return null;
     }
     const result = await response.json();
-    if (result?.site !== acceptThisSite || result?.purpose !== 'reminders' || result?.allowed !== true ||
-        result.form !== settings.form || result.privacy !== settings.privacy ||
-        !Number.isSafeInteger(result.grantedAt) || result.grantedAt < createdAt ||
-        result.grantedAt > Math.min(Date.now(), latestGrant)) return null;
-    return { form: settings.form, privacy: settings.privacy, grantedAt: result.grantedAt };
+    if (result?.site !== acceptThisSite || result?.purpose !== 'reminders' ||
+        result.form !== settings.form || result.privacy !== settings.privacy) return null;
+    const { form, privacy } = settings;
+    if (result.allowed === false && result.grantedAt === null) return { form, privacy, allowed: false, grantedAt: null };
+    if (result.allowed !== true || !Number.isSafeInteger(result.grantedAt) ||
+        result.grantedAt <= 0 || result.grantedAt > Date.now()) return null;
+    return { form, privacy, allowed: true, grantedAt: result.grantedAt as number };
   } catch {
     return null;
   }
+}
+
+// Never cache a grant or infer one from a signup receipt, a campaign subscription
+// or an unchecked form. Only the reviewed, dedicated reminders purpose qualifies.
+export async function reminderPermission(email: string, createdAt: number, latestGrant: number) {
+  if (!Number.isSafeInteger(createdAt) || !Number.isSafeInteger(latestGrant) ||
+      createdAt <= 0 || createdAt > latestGrant) return null;
+  const decision = await currentReminderDecision(email);
+  if (!decision?.allowed || decision.grantedAt === null ||
+      decision.grantedAt < createdAt || decision.grantedAt > latestGrant) return null;
+  const { form, privacy, grantedAt } = decision;
+  return { form, privacy, grantedAt };
 }

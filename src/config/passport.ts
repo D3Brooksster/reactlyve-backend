@@ -29,11 +29,17 @@ passport.use(new GoogleStrategy(
   },
   async (accessToken, refreshToken, profile, done) => {
     try {
-      return done(null, await googleAccount({
+      const authority = googleEmailAuthority(profile);
+      const account = await googleAccount({
         google_id: profile.id, email: profile.emails?.[0]?.value!,
-        authority: googleEmailAuthority(profile),
+        authority,
         name: profile.displayName, picture: profile.photos?.[0]?.value,
-      }));
+      });
+      // Existing accounts keep their stored address, which may no longer
+      // match Google's. Pass evidence for this login only, never via the UI.
+      const verifiedGoogle = !!authority && !('pendingSignup' in account) &&
+        account.google_id === profile.id && account.email === profile.emails?.[0]?.value;
+      return done(null, account, { verifiedGoogle });
     } catch (err) {
       return done(err as Error, undefined);
     }

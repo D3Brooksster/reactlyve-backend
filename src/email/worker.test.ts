@@ -8,12 +8,14 @@ import type { Server } from 'node:http';
 import { query } from '../config/database.config';
 import { acceptThisSite } from '../utils/acceptThis';
 import { brevoEvents, emailLinks, emailPreferences } from './routes';
-import { blockedBySender } from './brevo';
+import { blockedBySender, getDeliveryOutcome, getSenderSuppressionSummary } from './brevo';
+import { emailConsentReport, emailReport } from './reporting';
 import { recipientKey, reminderPermission } from './permissions';
-import { runEmailBatch } from './worker';
+import { checkDeliveryReceipt, runEmailBatch } from './worker';
 
 jest.mock('../config/database.config', () => ({ query: jest.fn() }));
-jest.mock('./brevo', () => ({ ...jest.requireActual('./brevo'), blockedBySender: jest.fn() }));
+jest.mock('./brevo', () => ({ ...jest.requireActual('./brevo'), blockedBySender: jest.fn(),
+  getDeliveryOutcome: jest.fn(), getSenderSuppressionSummary: jest.fn() }));
 const blocks = jest.mocked(blockedBySender);
 jest.setTimeout(90_000);
 const db = new PGlite();
@@ -47,6 +49,81 @@ async function preferences(value?: unknown) {
   });
 }
 const deliveries = async () => (await db.query('SELECT status, kind, permission FROM email_deliveries')).rows;
+const report = async () => (await http(base + '/report')).json();
+const lookup = (ids: string[]) => http(base + '/report/consent', {
+  method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ ids }),
+});
+
+it('reports explicit opt-outs once and keeps complaints and bounces separate', async () => {
+  await preferences({ reactionReady: true });
+  await preferences({ reactionReady: false });
+  await preferences({ reactionReady: false });
+  await preferences({ marketingSuppressed: true });
+  await preferences({ marketingSuppressed: true });
+  await event('hard_bounce');
+  const result = await http(base + '/report');
+  expect(result.status).toBe(200);
+  expect(result.headers.get('cache-control')).toContain('no-store');
+  const data = await result.json();
+  expect(data.unsubscribes).toEqual({ marketing: 1, alerts: 1 });
+  expect(data.accounts).toMatchObject([{ id: user, alertSince: null, restriction: 'all' }]);
+  expect(data.provider).toBeNull();
+  expect(JSON.stringify(data)).not.toContain(email);
+  expect(JSON.stringify(data)).not.toContain(recipientKey(email));
+});
+
+it('never counts a provider block alone as a marketing unsubscribe', async () => {
+  await event('hard_bounce');
+  expect((await report()).unsubscribes).toEqual({ marketing: 0, alerts: 0 });
+});
+
+it('looks up verified decisions only for existing accounts and preserves unknown status', async () => {
+  expect((await lookup([email])).status).toBe(400);
+  expect((await lookup(Array.from({ length: 11 }, () => randomUUID()))).status).toBe(400);
+  const result = await (await lookup([user, randomUUID()])).json();
+  expect(outbound).toHaveBeenCalledTimes(1);
+  expect(result.decisions).toEqual({ [user]: { consent: 'verified', grantedAt: expect.any(Number) } });
+  outbound.mockResolvedValueOnce(Response.json({ ...grant(), allowed: false, grantedAt: null }));
+  expect((await (await lookup([user])).json()).decisions[user].consent).toBe('none');
+  outbound.mockResolvedValueOnce(Response.json({ ...grant(), form: 22 }));
+  expect((await (await lookup([user])).json()).decisions[user].consent).toBe('unknown');
+  await db.exec('UPDATE reminder_permission_budget SET checks = 120');
+  expect((await (await lookup([user])).json()).limited).toBe(true);
+  expect(outbound).toHaveBeenCalledTimes(3);
+  expect((await deliveries()).length).toBe(0);
+});
+
+it('checks a newly accepted message without replaying it, limits polling and records a terminal failure', async () => {
+  process.env.REACTLYVE_BREVO_POLL_ONLY = 'true';
+  delete process.env.REACTLYVE_REMINDERS_FROM;
+  await preferences({ reactionReady: true });
+  await newReaction('approved');
+  const messageId = '<receipt@relay.example.org>';
+  outbound.mockResolvedValueOnce(Response.json({ messageId }, { status: 201 }));
+  await runEmailBatch();
+  expect((await report()).deliveries).toMatchObject([{ sent: 1, delivered: 0, failed: 0 }]);
+  await db.exec('UPDATE email_deliveries SET next_check_at = now()');
+  const check = jest.mocked(getDeliveryOutcome);
+  check.mockImplementationOnce(async (id, matches) => {
+    expect(id).toBe(messageId);
+    expect(matches(email)).toBe(true);
+    expect(matches('other@example.org')).toBe(false);
+    return null;
+  });
+  await checkDeliveryReceipt();
+  await db.exec('UPDATE email_deliveries SET next_check_at = now()');
+  await checkDeliveryReceipt();
+  expect(check).toHaveBeenCalledTimes(1);
+  await db.exec('UPDATE reminder_permission_budget SET next_delivery_poll = NULL');
+  check.mockResolvedValueOnce('failed');
+  await checkDeliveryReceipt();
+  await runEmailBatch();
+  expect(sent()).toHaveLength(1);
+  const stats = await report();
+  expect(stats.deliveries).toMatchObject([{ kind: 'reaction_ready', sent: 1, failed: 1, delivered: 0 }]);
+  expect(stats.accounts).toMatchObject([{ sent: 1, failures: 1 }]);
+  expect(JSON.stringify(stats)).not.toContain(messageId);
+});
 async function newReaction(status = 'pending') {
   await db.query('INSERT INTO messages VALUES ($1, $2)', [message, user]);
   await db.query('INSERT INTO reactions(id, messageid, videourl, moderation_status) VALUES ($1,$2,$3,$4)',
@@ -63,10 +140,17 @@ beforeAll(async () => {
   const migration = readFileSync(join(__dirname, '../../migrations/202612311800_engagement_email.sql'), 'utf8');
   await db.exec(migration);
   await db.exec(migration);
+  for (const file of ['202701010300_email_invitation', '202701010301_email_reporting']) {
+    const sql = readFileSync(join(__dirname, '../../migrations/' + file + '.sql'), 'utf8');
+    await db.exec(sql);
+    await db.exec(sql);
+  }
   const app = express();
   app.use('/api/email', emailLinks);
   app.use('/api/webhooks', brevoEvents);
   app.use(express.json());
+  app.get('/report', emailReport);
+  app.post('/report/consent', emailConsentReport);
   app.use('/api/auth/email-preferences', (req, _res, next) => {
     req.user = { id: user, email, google_id: 'google' } as Express.User;
     next();
@@ -89,12 +173,15 @@ beforeEach(async () => {
   delete process.env.REACTLYVE_BREVO_CLIENT_SECRET;
   delete process.env.REACTLYVE_BREVO_POLL_ONLY;
   blocks.mockReset().mockResolvedValue(new Set());
+  jest.mocked(getSenderSuppressionSummary).mockReset().mockResolvedValue(null);
+  jest.mocked(getDeliveryOutcome).mockReset().mockResolvedValue(null);
   (query as jest.Mock).mockClear();
   outbound.mockReset().mockImplementation(async (url: string) => url.includes('brevo.com')
     ? Response.json({ messageId: 'test' }, { status: 201 }) : Response.json(grant()));
   global.fetch = outbound;
-  await db.exec(`TRUNCATE email_deliveries, email_suppressions, users, messages, reactions;
-    UPDATE reminder_permission_budget SET checks = 0, bucket = date_trunc('hour', now(), 'UTC'), paused_until = NULL`);
+  await db.exec(`TRUNCATE email_deliveries, email_suppressions, users, messages, reactions CASCADE;
+    UPDATE reminder_permission_budget SET checks = 0, bucket = date_trunc('hour', now(), 'UTC'),
+      paused_until = NULL, next_delivery_poll = NULL`);
   await db.query("INSERT INTO users (id, email, google_id, created_at) VALUES ($1,$2,'google',now()-interval '49 hours')", [user, email]);
 });
 afterAll(async () => {

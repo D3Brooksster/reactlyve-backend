@@ -4,6 +4,7 @@ import crypto from 'crypto';
 import { AppUser } from '../entity/User'; // Import kept for type assertions
 import { query } from '../config/database.config';
 import { policyReview } from '../utils/agreements';
+import { googleSessionProof } from '../utils/googleEmail';
 import { clearApproval, readApproval, saveApproval, signupCookie } from '../utils/signupApproval';
 // AuthenticatedRequest import removed
 
@@ -30,6 +31,10 @@ export const requireSession = async (req: Request, res: Response, next: NextFunc
     const { rows } = await query('SELECT * FROM users WHERE id = $1', [payload.id]);
     if (!rows.length) return res.status(401).json({ error: 'User not found' });
     req.user = rows[0] as AppUser; // Changed User to AppUser
+    if (typeof payload.verifiedGoogle === 'string' && typeof payload.iat === 'number' &&
+        payload.verifiedGoogle === googleSessionProof(rows[0])) {
+      res.locals.googleVerifiedAt = payload.iat * 1000;
+    }
     return next();
   } catch {
     return res.status(401).json({ error: 'Invalid or expired token' });

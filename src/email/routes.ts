@@ -36,11 +36,13 @@ export const emailPreferences: RequestHandler = async (req, res) => {
   res.json({ available, reactionReady: !!account?.reaction_alerts_since, marketingSuppressed: !!block });
 };
 
-async function suppress(key: string, all: boolean) {
+async function suppress(key: string, all: boolean, optOut = !all) {
   await query(
-    `INSERT INTO email_suppressions (recipient_key, all_mail) VALUES ($1, $2)
+    `INSERT INTO email_suppressions (recipient_key, all_mail, marketing_stopped_at)
+       VALUES ($1, $2, CASE WHEN $3 THEN now() END)
      ON CONFLICT (recipient_key) DO UPDATE SET
-       all_mail = email_suppressions.all_mail OR EXCLUDED.all_mail, changed_at = now()`, [key, all]
+       marketing_stopped_at = COALESCE(email_suppressions.marketing_stopped_at, EXCLUDED.marketing_stopped_at),
+       all_mail = email_suppressions.all_mail OR EXCLUDED.all_mail, changed_at = now()`, [key, all, optOut]
   );
 }
 
@@ -147,7 +149,7 @@ brevoEvents.post('/brevo', verifyBrevo, json({ limit: '32kb', inflate: false }),
     // A transactional unsubscribe without a delivery reference could be an
     // alert. Pause both streams unless the event identifies a campaign.
     const unscoped = !id && name === 'unsubscribed' && !req.body.camp_id;
-    if (failed || unsubscribed) await suppress(key, failed || unscoped);
+    if (failed || unsubscribed) await suppress(key, failed || unscoped, unsubscribed);
     if (id && !unsubscribed) {
       await query(
         `UPDATE email_deliveries SET status = $3

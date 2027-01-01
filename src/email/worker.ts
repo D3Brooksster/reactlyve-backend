@@ -1,6 +1,6 @@
 import { randomBytes, randomUUID } from 'node:crypto';
 import { query } from '../config/database.config';
-import { blockedBySender, type EmailKind, sendBrevo } from './brevo';
+import { blockedBySender, type EmailKind, getDeliveryOutcome, sendBrevo } from './brevo';
 import {
   alertsEnabled, allowedRecipient, PermissionDeferred, recipientKey, reminderConfig, reminderPermission, tokenHash,
 } from './permissions';
@@ -96,12 +96,49 @@ async function dispatch(item: Candidate, blocked: Set<string>) {
   );
   if (!result.rows.length || !alertsEnabled() || !allowedRecipient(email)) { await skip(); return; }
 
+  let messageId: string | null = null;
   const outcome = await sendBrevo({
     kind, email, deliveryId: id,
+    onAccepted: value => { messageId = value; },
     unsubscribeUrl: `https://api.reactlyve.com/api/email/unsubscribe/${token}`,
   });
   // A delivery or bounce webhook can win the race with this response.
-  await query("UPDATE email_deliveries SET status = $2 WHERE id = $1 AND status = 'sending'", [id, outcome]);
+  await query(
+    `UPDATE email_deliveries SET status = $2, provider_message_id = $3::text,
+      next_check_at = CASE WHEN $3::text IS NOT NULL THEN now() + interval '2 minutes' END
+     WHERE id = $1 AND status = 'sending'`, [id, outcome, outcome === 'sent' ? messageId : null]
+  );
+}
+
+// This shared Brevo account has no cross-app webhook. Reserve at most one
+// exact-message lookup per minute across replicas. Never retry the email.
+export async function checkDeliveryReceipt() {
+  if (!alertsEnabled() || process.env.REACTLYVE_BREVO_POLL_ONLY !== 'true') return;
+  const { rows: [item] } = await query(`
+    WITH due AS (
+      SELECT id FROM email_deliveries
+      WHERE status = 'sent' AND provider_message_id IS NOT NULL AND next_check_at <= now()
+        AND attempted_at > now() - interval '29 days'
+      ORDER BY next_check_at, id LIMIT 1
+    ), slot AS (
+      UPDATE reminder_permission_budget SET next_delivery_poll = now() + interval '60 seconds'
+      WHERE (next_delivery_poll IS NULL OR next_delivery_poll <= now()) AND EXISTS (SELECT FROM due)
+      RETURNING singleton
+    )
+    UPDATE email_deliveries d SET check_count = check_count + 1,
+      next_check_at = now() + CASE check_count
+        WHEN 0 THEN interval '15 minutes' WHEN 1 THEN interval '2 hours'
+        WHEN 2 THEN interval '12 hours' WHEN 3 THEN interval '2 days'
+        WHEN 4 THEN interval '5 days' END
+    FROM due, slot WHERE d.id = due.id AND d.status = 'sent'
+    RETURNING d.id, d.provider_message_id, d.recipient_key`);
+  if (!item) return;
+  const outcome = await getDeliveryOutcome(item.provider_message_id,
+    email => recipientKey(email) === item.recipient_key);
+  if (outcome) {
+    await query(`UPDATE email_deliveries SET status = $2, next_check_at = NULL
+      WHERE id = $1 AND status = 'sent'`, [item.id, outcome]);
+  }
 }
 
 async function due(alerts: boolean): Promise<Candidate[]> {
@@ -157,6 +194,7 @@ export function startEmailWorker() {
     running = true;
     try {
       await runEmailBatch();
+      await checkDeliveryReceipt();
     } catch {
       console.error('Could not check scheduled emails.');
     } finally {

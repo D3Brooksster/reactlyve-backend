@@ -40,21 +40,25 @@ beforeEach(() => {
   (publishedSubscription as jest.Mock).mockResolvedValue(subscription);
 });
 
-it.each([['unauthenticated', 401], ['guest', 403], ['user', 403]] as const)(
-  'blocks a %s caller at the plan route',
-  async (role, status) => {
-    const headers = role === 'unauthenticated' ? {} : { authorization: 'Bearer test' };
-    db.mockResolvedValue(data({ role }));
-    const req = { method: 'PUT', url: '/users/recipient/plan', headers, body: { plan: 'creator' } };
-    const res = response();
-    await new Promise<void>((resolve, reject) => {
-      (res.json as jest.Mock).mockImplementation(() => resolve());
-      admin(req as unknown as Request, res, (err?: unknown) => reject(err ?? new Error('Missing plan route')));
-    });
-    expect(res.status).toHaveBeenCalledWith(status);
-    expect(db).toHaveBeenCalledTimes(status === 401 ? 0 : 1);
-  }
-);
+describe.each([
+  ['PUT', '/users/recipient/plan'],
+  ['GET', '/email-communications'],
+  ['POST', '/email-communications/consent'],
+])('%s %s', (method, url) => {
+  it.each([['unauthenticated', 401], ['guest', 403], ['user', 403]] as const)(
+    'blocks a %s caller before loading admin data', async (role, status) => {
+      const headers = role === 'unauthenticated' ? {} : { authorization: 'Bearer test' };
+      db.mockResolvedValue(data({ role }));
+      const req = { method, url, headers, body: { plan: 'creator' } };
+      const res = response();
+      await new Promise<void>((resolve, reject) => {
+        (res.json as jest.Mock).mockImplementation(() => resolve());
+        admin(req as unknown as Request, res, (err?: unknown) => reject(err ?? new Error('Missing admin route')));
+      });
+      expect(res.status).toHaveBeenCalledWith(status);
+      expect(db).toHaveBeenCalledTimes(status === 401 ? 0 : 1);
+  });
+});
 
 it.each([
   ['free', 3, 9, 3], ['plus', 10, 30, 5], ['creator', 40, 150, 20],

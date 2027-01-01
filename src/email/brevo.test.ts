@@ -1,4 +1,6 @@
-import { blockedBySender, brevoConfigured, sendBrevo, type EmailKind } from './brevo';
+import {
+  blockedBySender, brevoConfigured, getDeliveryOutcome, getSenderSuppressionSummary, sendBrevo, type EmailKind,
+} from './brevo';
 import { acceptThisSite } from '../utils/acceptThis';
 
 const delivery = {
@@ -240,4 +242,132 @@ test('a changed total, second-page failure or timeout discards the entire list',
     .mockRejectedValueOnce(new Error('timeout'));
   for (let i = 0; i < 3; i++) expect(await blockedBySender()).toBeNull();
   expect(mock).toHaveBeenCalledTimes(5);
+});
+
+test('the admin breakdown counts distinct addresses and only explicit email opt-outs', async () => {
+  const asOf = '2026-12-31T12:00:00.000Z';
+  const since = '2026-12-01T12:00:00.000Z';
+  const older = '2026-12-01T11:59:59Z';
+  jest.spyOn(Date, 'now').mockReturnValue(Date.parse(asOf));
+  const row = (local: string, code: string, blockedAt: string) => ({
+    email: local + '@example.org', senderEmail: from, blockedAt, reason: { code, message: 'Unsubscribed' },
+  });
+  const contacts = [
+    row('a', 'unsubscribedViaEmail', since), row('A', 'unsubscribedViaEmail', since),
+    row('b', 'hardBounce', older), row('c', 'contactFlaggedAsSpam', asOf),
+    row('d', 'unsubscribedViaApi', '2026-12-01T15:00:00+02:00'),
+    row('e', 'unsubscribedViaMA', '2026-11-31T12:00:00Z'), row('f', 'adminBlocked', '2027-01-01T00:00:00Z'),
+    row('g', 'unknown', older),
+    row('h', 'unsubscribedViaEmail', older), row('h', 'hardBounce', asOf),
+  ];
+  jest.mocked(fetch).mockResolvedValueOnce(Response.json({ contacts, count: contacts.length }));
+  const report = await getSenderSuppressionSummary();
+  expect(report).toEqual({
+    sender: from, asOf, since, coverage: 'current-suppressions', undated: 3,
+    current: { total: 8, unsubscribedViaEmail: 1, hardBounce: 1, complaint: 1, other: 5 },
+    recent: { total: 3, unsubscribedViaEmail: 1, hardBounce: 0, complaint: 1, other: 1 },
+  });
+  expect(JSON.stringify(report)).not.toContain('example.org');
+});
+
+test('concurrent dashboard reads share only the sender aggregate, never the worker blocklist', async () => {
+  process.env.REACTLYVE_EMAIL_FROM = 'updates@reactlyve.com';
+  const now = Date.now();
+  const clock = jest.spyOn(Date, 'now').mockReturnValue(now);
+  const mock = jest.mocked(fetch);
+  mock.mockResolvedValueOnce(empty()).mockResolvedValueOnce(empty()).mockResolvedValueOnce(empty());
+  const [first, second] = await Promise.all([getSenderSuppressionSummary(), getSenderSuppressionSummary()]);
+  expect(first?.current.total).toBe(0);
+  expect(first).toEqual(second);
+  expect(await getSenderSuppressionSummary()).toEqual(first);
+  expect(mock).toHaveBeenCalledTimes(1);
+  expect(await blockedBySender()).toEqual(new Set());
+  expect(mock).toHaveBeenCalledTimes(2);
+  clock.mockReturnValue(now + 61_000);
+  expect((await getSenderSuppressionSummary())?.asOf).not.toEqual(first?.asOf);
+  expect(mock).toHaveBeenCalledTimes(3);
+  process.env.REACTLYVE_EMAIL_FROM = from;
+  mock.mockResolvedValueOnce(Response.json({ contacts: page, count: 101 }))
+    .mockResolvedValueOnce(Response.json({ contacts: [{ ...page[0], senderEmail: 'another@example.com' }], count: 101 }));
+  expect(await getSenderSuppressionSummary()).toBeNull();
+  expect(await getSenderSuppressionSummary()).toBeNull();
+  expect(mock).toHaveBeenCalledTimes(5);
+  clock.mockReturnValue(now + 77_000);
+  mock.mockResolvedValueOnce(empty());
+  expect((await getSenderSuppressionSummary())?.sender).toEqual(from);
+});
+
+const messageId = '<202701.123+456@relay.example.org>';
+const eventRow = { messageId, email: delivery.email.toUpperCase(), from, event: 'delivered' };
+const recipientMatches = (email: string) => email === delivery.email;
+
+test('provides only the exact accepted ID for reconciliation, without changing delivery on observer failure', async () => {
+  const onAccepted = jest.fn(() => { throw new Error('test observer'); });
+  jest.mocked(fetch).mockResolvedValueOnce(Response.json({ messageId }, { status: 201 }))
+    .mockResolvedValueOnce(Response.json({ messageId: 'multiple,ids' }, { status: 201 }))
+    .mockResolvedValueOnce(Response.json({ messageId }, { status: 400 }));
+  expect(await sendBrevo({ ...delivery, onAccepted })).toBe('sent');
+  expect(onAccepted).toHaveBeenCalledWith(messageId);
+  expect(await sendBrevo({ ...delivery, onAccepted })).toBe('unknown');
+  expect(await sendBrevo({ ...delivery, onAccepted })).toBe('rejected');
+  expect(onAccepted).toHaveBeenCalledTimes(1);
+  expect(fetch).toHaveBeenCalledTimes(3);
+});
+
+test('reads only the locally stored provider ID and only reports a verified outcome', async () => {
+  oauth('events-read');
+  const mock = jest.mocked(fetch);
+  mock.mockResolvedValueOnce(grant(read, 'read-status')).mockResolvedValueOnce(Response.json({
+    events: [{ ...eventRow, from: undefined }, { ...eventRow, event: 'opened' }, { ...eventRow, event: 'clicks' }],
+  }));
+  expect(await getDeliveryOutcome(messageId, recipientMatches)).toBe('delivered');
+  expect(mock).toHaveBeenCalledTimes(2);
+  const [endpoint, options] = mock.mock.calls[1];
+  const url = new URL(String(endpoint));
+  expect(url.origin + url.pathname).toBe('https://api.brevo.com/v3/smtp/statistics/events');
+  expect(Object.fromEntries(url.searchParams)).toEqual({ messageId, limit: '100', days: '30' });
+  expect(options).toMatchObject({
+    headers: { Authorization: 'Bearer read-status' }, redirect: 'error', method: 'GET', cache: 'no-store',
+  });
+});
+
+test.each(['hardBounces', 'invalid', 'blocked', 'error'])('confirms a %s for the same delivery', async event => {
+  jest.mocked(fetch).mockResolvedValueOnce(Response.json({ events: [{ ...eventRow, event }] }));
+  expect(await getDeliveryOutcome(messageId, recipientMatches)).toBe('failed');
+});
+
+test('never requests an unfiltered or ambiguous provider report', async () => {
+  for (const id of ['', ' ', 'id1,id2', '<malformed', 'a'.repeat(513), 'id\r\ncc', '?tag=x']) {
+    expect(await getDeliveryOutcome(id, recipientMatches)).toBeNull();
+  }
+  expect(fetch).not.toHaveBeenCalled();
+});
+
+test('rejects cross-sender, cross-delivery, malformed, incomplete and contradictory results', async () => {
+  for (const events of [
+    [], null, [eventRow, { ...eventRow, from: 'other@example.org' }],
+    [eventRow, { ...eventRow, messageId: '<other@example.org>' }],
+    [eventRow, { ...eventRow, email: 'someone@example.org' }], [eventRow, { ...eventRow, from: null }],
+    [eventRow, { ...eventRow, event: 'hardBounces' }], Array(100).fill(eventRow),
+    ['requests', 'opened', 'clicks', 'unsubscribed', 'deferred', 'softBounces', 'bounces', 'spam']
+      .map(event => ({ ...eventRow, event })),
+  ]) {
+    jest.mocked(fetch).mockResolvedValueOnce(Response.json({ events }));
+    expect(await getDeliveryOutcome(messageId, recipientMatches)).toBeNull();
+  }
+});
+
+test('respects provider backoff for statistics without delaying sender suppression reads', async () => {
+  const start = Date.parse('2025-01-01T00:00:00Z');
+  const clock = jest.spyOn(Date, 'now').mockReturnValue(start);
+  const mock = jest.mocked(fetch);
+  mock.mockResolvedValueOnce(new Response('', { status: 429, headers: { 'Retry-After': '120' } }))
+    .mockResolvedValueOnce(empty()).mockResolvedValueOnce(Response.json({ events: [eventRow] }));
+  expect(await getDeliveryOutcome(messageId, recipientMatches)).toBeNull();
+  clock.mockReturnValue(start + 90_000);
+  expect(await getDeliveryOutcome(messageId, recipientMatches)).toBeNull();
+  expect(mock).toHaveBeenCalledTimes(1);
+  expect(await blockedBySender()).toEqual(new Set());
+  clock.mockReturnValue(start + 121_000);
+  expect(await getDeliveryOutcome(messageId, recipientMatches)).toBe('delivered');
 });

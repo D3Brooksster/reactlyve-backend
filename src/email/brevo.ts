@@ -7,10 +7,12 @@ type Delivery = {
   email: string;
   unsubscribeUrl: string;
   deliveryId: string;
+  onAccepted?: (messageId: string) => void;
 };
 
 const endpoint = 'https://api.brevo.com/v3/smtp/email';
 const blockedEndpoint = 'https://api.brevo.com/v3/smtp/blockedContacts';
+const eventsEndpoint = 'https://api.brevo.com/v3/smtp/statistics/events';
 const tokenEndpoint = 'https://api.brevo.com/realms/partner/oauth/token';
 const sender = /^[a-z0-9_+-]+(?:\.[a-z0-9_+-]+)*@(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)*reactlyve\.com$/i;
 const emailAddress = /^[^\s@<>,;]+@[^\s@<>,;]+\.[^\s@<>,;]+$/;
@@ -97,16 +99,15 @@ function invalidate(scope: Scope, headers: Record<string, string>) {
 
 // The sender filter isolates this app on a shared Brevo account. Discard every
 // page if the provider ignores the filter or returns an incomplete snapshot.
-export async function blockedBySender(): Promise<Set<string> | null> {
-  const account = configuration();
-  if (!account) return null;
+async function readBlockedContacts(
+  account: Account, signal: AbortSignal,
+  collect: (email: string, reasonCode: unknown, blockedAt: unknown) => void,
+): Promise<boolean> {
   const scope = 'transactional.email:read';
   const headers = await authorize(account, scope);
-  if (!headers) return null;
-  const blocked = new Set<string>();
+  if (!headers || signal.aborted) return false;
   const limit = 100;
   let total: number | undefined;
-  const signal = AbortSignal.timeout(15000);
   try {
     for (let offset = 0; ; offset += limit) {
       const query = new URLSearchParams({ senders: account.from, limit: String(limit), offset: String(offset) });
@@ -114,20 +115,184 @@ export async function blockedBySender(): Promise<Set<string> | null> {
       if (response.status !== 200) {
         if (response.status === 401) invalidate(scope, headers);
         await response.body?.cancel();
-        return null;
+        return false;
       }
       const { contacts, count } = await response.json();
       if (!Number.isSafeInteger(count) || count < 0 || (total !== undefined && total !== count) ||
-          !Array.isArray(contacts) || contacts.length !== Math.min(limit, count - offset)) return null;
+          !Array.isArray(contacts) || contacts.length !== Math.min(limit, count - offset)) return false;
       total = count;
       for (const contact of contacts) {
         const email = contact?.email?.trim().toLowerCase();
         if (!email || email.length > 254 || !emailAddress.test(email) ||
-            contact.senderEmail?.trim().toLowerCase() !== account.from) return null;
-        blocked.add(email);
+            contact.senderEmail?.trim().toLowerCase() !== account.from) return false;
+        collect(email, contact.reason?.code, contact.blockedAt);
       }
-      if (offset + contacts.length === count) return blocked;
+      if (offset + contacts.length === count) return true;
     }
+  } catch {
+    return false;
+  }
+}
+
+export async function blockedBySender(): Promise<Set<string> | null> {
+  const account = configuration();
+  if (!account) return null;
+  const blocked = new Set<string>();
+  const ok = await readBlockedContacts(account, AbortSignal.timeout(15000), email => blocked.add(email));
+  return ok ? blocked : null;
+}
+
+export type SenderSuppressionCounts = {
+  total: number;
+  unsubscribedViaEmail: number;
+  hardBounce: number;
+  complaint: number;
+  other: number;
+};
+
+export type SenderSuppressionSummary = {
+  sender: string;
+  asOf: string;
+  coverage: 'current-suppressions';
+  current: SenderSuppressionCounts;
+  since: string;
+  recent: SenderSuppressionCounts;
+  undated: number;
+};
+
+type Reason = Exclude<keyof SenderSuppressionCounts, 'total'>;
+type Window = 'recent' | 'older' | 'undated';
+
+// Brevo documents code as stable. Never infer a user's action from the free
+// text, admin blocks, or changes made by an API or marketing automation.
+function reason(code: unknown): Reason {
+  if (code === 'unsubscribedViaEmail' || code === 'hardBounce') return code;
+  if (code === 'contactFlaggedAsSpam') return 'complaint';
+  return 'other';
+}
+
+function dateWindow(value: unknown, since: number, end: number): Window {
+  if (typeof value !== 'string' ||
+      !/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?(?:Z|[+-]\d\d:\d\d)$/.test(value)) return 'undated';
+  const at = Date.parse(value);
+  if (!Number.isFinite(at) || at > end || new Date(value.slice(0, 10)).toISOString().slice(0, 10) !== value.slice(0, 10)) {
+    return 'undated';
+  }
+  return at >= since ? 'recent' : 'older';
+}
+
+async function suppressionSnapshot(account: Account): Promise<SenderSuppressionSummary | null> {
+  const at = Date.now();
+  const since = at - 30 * 86_400_000;
+  const rows = new Map<string, { category: Reason; period: Window }>();
+  const ok = await readBlockedContacts(account, AbortSignal.timeout(5000), (email, code, date) => {
+    const previous = rows.get(email);
+    const category = reason(code);
+    const period = dateWindow(date, since, at);
+    // One address contributes at most once. Conflicting rows prove neither
+    // the cause nor timing of the block for the affected field.
+    rows.set(email, {
+      category: previous && previous.category !== category ? 'other' : category,
+      period: previous && previous.period !== period ? 'undated' : period,
+    });
+  });
+  if (!ok) return null;
+  const current = { total: 0, unsubscribedViaEmail: 0, hardBounce: 0, complaint: 0, other: 0 };
+  const recent = { ...current };
+  let undated = 0;
+  for (const { category, period } of rows.values()) {
+    current.total++;
+    current[category]++;
+    if (period === 'undated') undated++;
+    if (period === 'recent') {
+      recent.total++;
+      recent[category]++;
+    }
+  }
+  return {
+    sender: account.from, asOf: new Date(at).toISOString(), coverage: 'current-suppressions',
+    current, since: new Date(since).toISOString(), recent, undated,
+  };
+}
+
+// Admin reads share a short-lived aggregate only. The worker always calls
+// blockedBySender() directly, including while this cache is populated.
+let summaryCache: { account: Account; expires: number; result: Promise<SenderSuppressionSummary | null> } | undefined;
+
+export async function getSenderSuppressionSummary(): Promise<SenderSuppressionSummary | null> {
+  const account = configuration();
+  if (!account) return null;
+  const previous = summaryCache?.account;
+  if (summaryCache && previous && previous.from === account.from && Date.now() < summaryCache.expires &&
+      ('key' in account ? 'key' in previous && previous.key === account.key :
+        'clientId' in previous && previous.clientId === account.clientId && previous.clientSecret === account.clientSecret)) {
+    return summaryCache.result;
+  }
+  const entry = { account, expires: Date.now() + 60_000, result: suppressionSnapshot(account) };
+  summaryCache = entry;
+  const result = await entry.result;
+  if (!result) entry.expires = Date.now() + 15_000;
+  return result;
+}
+
+// Keep the provider's exact ID, including angle brackets. Never query an
+// empty, list-valued or truncated ID on an account serving multiple apps.
+function validMessageId(value: unknown): value is string {
+  if (typeof value !== 'string' || value.length > 512) return false;
+  const id = value.startsWith('<') && value.endsWith('>') ? value.slice(1, -1) : value;
+  return /^[A-Za-z0-9._+~-]+(?:@[A-Za-z0-9.-]+)?$/.test(id);
+}
+
+let eventsPausedUntil = 0;
+
+function pauseEventReads(headers: Headers) {
+  const now = Date.now();
+  const retry = headers.get('Retry-After') ?? '';
+  const reset = headers.get('x-sib-ratelimit-reset') ?? '';
+  const retryAt = /^\d{1,8}$/.test(retry) ? now + Number(retry) * 1000 : Date.parse(retry);
+  const resetAt = /^\d{1,8}$/.test(reset) ? now + Number(reset) * 1000 : 0;
+  eventsPausedUntil = Math.max(eventsPausedUntil, now + 60_000, resetAt, Number.isFinite(retryAt) ? retryAt : 0);
+}
+
+// Only call for the provider ID saved from this app's successful submission.
+// The events API supports a single event filter, so checking each possible
+// outcome separately would consume the shared five-request minute allowance.
+// Inspect delivery states only. Never persist or forward raw event details.
+export async function getDeliveryOutcome(
+  messageId: string, recipientKeyMatches: (email: string) => boolean,
+): Promise<'delivered' | 'failed' | null> {
+  const account = configuration();
+  if (!account || !validMessageId(messageId) || Date.now() < eventsPausedUntil) return null;
+  const scope = 'transactional.email:read';
+  const signal = AbortSignal.timeout(5000);
+  const headers = await authorize(account, scope);
+  if (!headers || signal.aborted) return null;
+  const limit = 100;
+  const query = new URLSearchParams({ messageId, days: '30', limit: String(limit) });
+  try {
+    const response = await fetch(eventsEndpoint + '?' + query, { ...privateRequest, method: 'GET', headers, signal });
+    if (response.status !== 200) {
+      if (response.status === 401) invalidate(scope, headers);
+      if (response.status === 429) pauseEventReads(response.headers);
+      await response.body?.cancel();
+      return null;
+    }
+    const { events } = await response.json();
+    // A full page may be truncated. Reject contradictory or mismatched
+    // reports in their entirety, even when one event looks like a match.
+    if (!Array.isArray(events) || events.length >= limit) return null;
+    let delivered = false;
+    let failed = false;
+    for (const row of events) {
+      if (row?.messageId !== messageId || typeof row.event !== 'string' ||
+          (row.from !== undefined && row.from.trim().toLowerCase() !== account.from)) return null;
+      const email = row.email.trim().toLowerCase();
+      if (email.length > 254 || !emailAddress.test(email) || recipientKeyMatches(email) !== true) return null;
+      if (row.event === 'delivered') delivered = true;
+      if (['hardBounces', 'blocked', 'invalid', 'error'].includes(row.event)) failed = true;
+    }
+    if (delivered === failed) return null;
+    return delivered ? 'delivered' : 'failed';
   } catch {
     return null;
   }
@@ -169,7 +334,13 @@ export async function sendBrevo(input: Delivery): Promise<'sent' | 'rejected' | 
     });
     if (response.status === 201) {
       const result = await response.json();
-      return typeof result?.messageId === 'string' && result.messageId.trim() ? 'sent' : 'unknown';
+      if (!validMessageId(result?.messageId)) return 'unknown';
+      try {
+        input.onAccepted?.(result.messageId);
+      } catch {
+        // Reporting failure cannot reverse Brevo's acceptance or justify a resend.
+      }
+      return 'sent';
     }
     if (response.status === 401) invalidate(scope, headers);
     await response.body?.cancel();
