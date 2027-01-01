@@ -1,6 +1,6 @@
 import { randomBytes, randomUUID } from 'node:crypto';
 import { query } from '../config/database.config';
-import { blockedBySender, type EmailKind, getDeliveryOutcome, sendBrevo } from './brevo';
+import { blockedBySender, deliveryEvents, type EmailKind, getDeliveryOutcome, sendBrevo } from './brevo';
 import {
   alertsEnabled, allowedRecipient, PermissionDeferred, recipientKey, reminderConfig, reminderPermission, tokenHash,
 } from './permissions';
@@ -48,10 +48,10 @@ async function dispatch(item: Candidate, blocked: Set<string>) {
   }
   const token = randomBytes(32).toString('hex');
   const claim = await query(
-    `INSERT INTO email_deliveries (id, user_id, kind, event_id, recipient_key, unsubscribe_hash)
-     SELECT $1, id, $3, $4, $5, $6 FROM users WHERE id = $2 AND email = $7 AND blocked IS NOT TRUE
+    `INSERT INTO email_deliveries (id, user_id, kind, event_id, recipient_key, unsubscribe_hash, is_test)
+     SELECT $1, id, $3, $4, $5, $6, $8 FROM users WHERE id = $2 AND email = $7 AND blocked IS NOT TRUE
      ON CONFLICT DO NOTHING RETURNING id`,
-    [id, user_id, kind, event_id, key, tokenHash(token), email]
+    [id, user_id, kind, event_id, key, tokenHash(token), email, process.env.REACTLYVE_EMAIL_TEST_RECIPIENT !== undefined]
   );
   if (!claim.rows.length) return;
 
@@ -110,35 +110,50 @@ async function dispatch(item: Candidate, blocked: Set<string>) {
   );
 }
 
-// This shared Brevo account has no cross-app webhook. Reserve at most one
-// exact-message lookup per minute across replicas. Never retry the email.
+// One event per poll. After a round without a match, wait for delayed
+// receipts before checking delivery and the failure states again. A final
+// inconclusive round leaves the message accepted, never assumed delivered.
+const waitAfterRound = ['15 minutes', '2 hours', '12 hours', '2 days', '5 days', null];
+
+// Reserve at most one exact-message lookup per minute across replicas.
+// The next_check_at lease allows another worker to recover from a crash.
 export async function checkDeliveryReceipt() {
   if (!alertsEnabled() || process.env.REACTLYVE_BREVO_POLL_ONLY !== 'true') return;
   const { rows: [item] } = await query(`
     WITH due AS (
       SELECT id FROM email_deliveries
       WHERE status = 'sent' AND provider_message_id IS NOT NULL AND next_check_at <= now()
-        AND attempted_at > now() - interval '29 days'
+        AND attempted_at > now() - interval '29 days' AND check_count >= 0 AND check_count < $1
       ORDER BY next_check_at, id LIMIT 1
     ), slot AS (
       UPDATE reminder_permission_budget SET next_delivery_poll = now() + interval '60 seconds'
       WHERE (next_delivery_poll IS NULL OR next_delivery_poll <= now()) AND EXISTS (SELECT FROM due)
       RETURNING singleton
     )
-    UPDATE email_deliveries d SET check_count = check_count + 1,
-      next_check_at = now() + CASE check_count
-        WHEN 0 THEN interval '15 minutes' WHEN 1 THEN interval '2 hours'
-        WHEN 2 THEN interval '12 hours' WHEN 3 THEN interval '2 days'
-        WHEN 4 THEN interval '5 days' END
+    UPDATE email_deliveries d SET next_check_at = now() + interval '60 seconds'
     FROM due, slot WHERE d.id = due.id AND d.status = 'sent'
-    RETURNING d.id, d.provider_message_id, d.recipient_key`);
+    RETURNING d.id, d.provider_message_id, d.recipient_key, d.check_count`,
+    [deliveryEvents.length * waitAfterRound.length]);
   if (!item) return;
+  const index = item.check_count % deliveryEvents.length;
   const outcome = await getDeliveryOutcome(item.provider_message_id,
-    email => recipientKey(email) === item.recipient_key);
-  if (outcome) {
-    await query(`UPDATE email_deliveries SET status = $2, next_check_at = NULL
-      WHERE id = $1 AND status = 'sent'`, [item.id, outcome]);
+    email => recipientKey(email) === item.recipient_key, deliveryEvents[index]);
+  if (outcome && typeof outcome === 'object') {
+    // All replicas must respect a provider cooldown. Retry the same filter
+    // when the pause ends without consuming another check or resending.
+    await query(`UPDATE reminder_permission_budget
+      SET next_delivery_poll = GREATEST(next_delivery_poll, $1::timestamptz)`, [outcome.retryAt.toISOString()]);
+    return;
   }
+  const round = Math.floor(item.check_count / deliveryEvents.length);
+  await query(`UPDATE email_deliveries SET status = COALESCE($2::text, status),
+      check_count = check_count + 1,
+      next_check_at = CASE
+        WHEN $2::text IS NOT NULL THEN NULL
+        WHEN $3::boolean THEN now() + $4::interval
+        ELSE next_check_at END
+    WHERE id = $1 AND status = 'sent' AND check_count = $5`,
+    [item.id, outcome, index === deliveryEvents.length - 1, waitAfterRound[round], item.check_count]);
 }
 
 async function due(alerts: boolean): Promise<Candidate[]> {

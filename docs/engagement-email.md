@@ -82,7 +82,7 @@ To pause all sends, turn off `REACTLYVE_EMAIL_ENABLED` and restart the backend. 
 
 ## Existing accounts and admin reporting
 
-Startup also applies `202701010300_email_invitation.sql` and `202701010301_email_reporting.sql`. Keep the original UTC launch time when resuming reminders. It determines which accounts count as existing users.
+Startup also applies `202701010300_email_invitation.sql`, `202701010301_email_reporting.sql` and `202701010600_email_report_scope.sql`. Keep the original UTC launch time when resuming reminders. It determines which accounts can receive the in-app invitation.
 
 After a Google sign-in, Reactlyve can show the current optional reminder choice to accounts created before launch. It skips blocked accounts, local and sender suppressions, current grants and unavailable checks. Closing the invitation records dismissal on the account. If access fails before a choice, the invitation can appear at a later sign-in. It never changes reaction alerts.
 
@@ -90,6 +90,8 @@ Direct enrolment requires a fresh, matching Google verification and an explicit 
 
 Open [Admin → Email communications](https://reactlyve.com/admin#email-communications) to check accounts, invitation responses and the past 30 days of email activity.
 
-- The invitation column records an earlier response. Current reminder permission comes from AcceptThis. The first ten eligible accounts are checked on load. Use **Check this page** for more and **Refresh** to recheck. Reporting stops at 120 total checks in the current UTC hour to preserve capacity for sign-ins and delivery. Unknown results never authorise sending.
-- Sent includes confirmed deliveries and subsequent failures. Rejections are separate. With sender polling enabled, Reactlyve looks up only its own Brevo message IDs, matching the recipient and checking the sender when supplied. It makes up to six checks per message, at most one lookup per minute across servers. Missing confirmations stay unconfirmed.
-- Unsubscribes count locally recorded marketing stops and alert switch-offs. The sender blocklist shows current Brevo blocks separately because they can overlap. An AcceptThis withdrawal appears as no current consent. Its API does not distinguish withdrawal from expiry or a missing decision.
+- The Overview returns totals only. Submit a name or email or select a status to see up to ten matches at a time. Both endpoints require an authenticated admin. Keep request and response bodies out of logs, traces and error reporting. Never put a search in a URL. **Clear** and **Refresh** remove results.
+- On requires a current AcceptThis grant and clear local and sender checks. A past invitation choice does not establish permission. Pending indicates a decision being checked. An unavailable check is unknown. Off can include a withdrawal, an expired grant or no choice. Reaction alerts use their own switch.
+- Reporting starts up to 40 permission checks per request with four at a time, stops starting checks after 12 seconds and stops at 120 total checks in the current UTC hour to preserve capacity for sign-ins and delivery. A narrower search can check an account directly. Unchecked accounts never count as confirmed. Admin sender summaries can be reused for one minute. Sending always uses its own checks.
+- Sent includes confirmed deliveries and subsequent failures. Rejections are separate. Previews never create claims. Claims made under a test-recipient restriction are excluded from activity from the scope migration onwards. With sender polling enabled, Reactlyve looks up only its own message IDs, matching the recipient and checking the sender when supplied. Each of up to six rounds checks delivery and up to four final failure types separately, at most one request per minute across servers. Missing confirmations stay unconfirmed.
+- Unsubscribes count distinct addresses across locally recorded marketing stops and alert switch-offs over 30 days. The sender blocklist shows current Brevo blocks separately because they can overlap. An AcceptThis withdrawal appears as no current consent. Its API does not distinguish withdrawal from expiry or a missing decision.

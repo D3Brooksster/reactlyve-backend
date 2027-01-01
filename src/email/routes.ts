@@ -88,7 +88,9 @@ emailLinks.route('/unsubscribe/:token').all(async (req, res) => {
   if (req.method !== 'POST') {
     const explanation = alert ? 'This turns off alerts for all your messages. You can turn them back on in Profile.'
       : 'This stops marketing emails from Reactlyve. Your reaction alert settings will stay the same.';
-    res.send(page(title, `<p>${explanation}</p><form method="post"><button type="submit">${title}</button></form>`));
+    // Never carry link decoration or a tracking query into the confirmation POST.
+    const action = '/api/email/unsubscribe/' + token;
+    res.send(page(title, `<p>${explanation}</p><form method="post" action="${action}"><button type="submit">${title}</button></form>`));
     return;
   }
   if (alert) {

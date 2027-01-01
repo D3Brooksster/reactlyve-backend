@@ -8,14 +8,14 @@ import type { Server } from 'node:http';
 import { query } from '../config/database.config';
 import { acceptThisSite } from '../utils/acceptThis';
 import { brevoEvents, emailLinks, emailPreferences } from './routes';
-import { blockedBySender, getDeliveryOutcome, getSenderSuppressionSummary } from './brevo';
-import { emailConsentReport, emailReport } from './reporting';
+import { blockedBySender, getDeliveryOutcome, getSenderSuppressionReport } from './brevo';
+import { searchEmailAccounts, emailReport } from './reporting';
 import { recipientKey, reminderPermission } from './permissions';
 import { checkDeliveryReceipt, runEmailBatch } from './worker';
 
 jest.mock('../config/database.config', () => ({ query: jest.fn() }));
 jest.mock('./brevo', () => ({ ...jest.requireActual('./brevo'), blockedBySender: jest.fn(),
-  getDeliveryOutcome: jest.fn(), getSenderSuppressionSummary: jest.fn() }));
+  getDeliveryOutcome: jest.fn(), getSenderSuppressionReport: jest.fn() }));
 const blocks = jest.mocked(blockedBySender);
 jest.setTimeout(90_000);
 const db = new PGlite();
@@ -50,9 +50,18 @@ async function preferences(value?: unknown) {
 }
 const deliveries = async () => (await db.query('SELECT status, kind, permission FROM email_deliveries')).rows;
 const report = async () => (await http(base + '/report')).json();
-const lookup = (ids: string[]) => http(base + '/report/consent', {
-  method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ ids }),
+const lookup = (query = '', status = 'all', page = 1) => http(base + '/report/search', {
+  method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ query, status, page }),
 });
+const matches = async (query = '', status = 'all', page = 1) => (await lookup(query, status, page)).json();
+const available = (blocked = false) => {
+  const current = { total: blocked ? 1 : 0, hardBounce: blocked ? 1 : 0, complaint: 0, unsubscribedViaEmail: 0, other: 0 };
+  jest.mocked(getSenderSuppressionReport).mockResolvedValue({
+    summary: { sender: 'sender@example.org', coverage: 'current-suppressions', current, recent: current,
+      asOf: new Date().toISOString(), since: new Date(Date.now() - 720 * hour).toISOString(), undated: 0 },
+    isBlocked: () => blocked,
+  });
+};
 
 it('reports explicit opt-outs once and keeps complaints and bounces separate', async () => {
   await preferences({ reactionReady: true });
@@ -65,32 +74,90 @@ it('reports explicit opt-outs once and keeps complaints and bounces separate', a
   expect(result.status).toBe(200);
   expect(result.headers.get('cache-control')).toContain('no-store');
   const data = await result.json();
-  expect(data.unsubscribes).toEqual({ marketing: 1, alerts: 1 });
-  expect(data.accounts).toMatchObject([{ id: user, alertSince: null, restriction: 'all' }]);
+  expect(data.unsubscribes).toEqual({ marketing: 1, alerts: 1, total: 1 });
+  expect(data.statuses.blocked).toBe(1);
+  expect(data).not.toHaveProperty('accounts');
+  expect(JSON.stringify(data)).not.toContain(user);
+  expect((await matches('', 'blocked')).accounts).toMatchObject([{ id: user, alertSince: null, restriction: 'all' }]);
   expect(data.provider).toBeNull();
   expect(JSON.stringify(data)).not.toContain(email);
   expect(JSON.stringify(data)).not.toContain(recipientKey(email));
 });
 
+it('leaves the combined opt-out total unknown when overlap cannot be checked', async () => {
+  await preferences({ reactionReady: true });
+  await preferences({ reactionReady: false });
+  await preferences({ marketingSuppressed: true });
+  delete process.env.REACTLYVE_EMAIL_HASH_KEY;
+  const snapshot = await report();
+  expect(snapshot).toMatchObject({ enabled: false, unsubscribes: { marketing: 1, alerts: 1, total: null } });
+  expect(snapshot.statuses.unknown).toBe(1);
+  expect(snapshot).not.toHaveProperty('accounts');
+});
+
 it('never counts a provider block alone as a marketing unsubscribe', async () => {
   await event('hard_bounce');
-  expect((await report()).unsubscribes).toEqual({ marketing: 0, alerts: 0 });
+  expect((await report()).unsubscribes).toEqual({ marketing: 0, alerts: 0, total: 0 });
 });
 
 it('looks up verified decisions only for existing accounts and preserves unknown status', async () => {
-  expect((await lookup([email])).status).toBe(400);
-  expect((await lookup(Array.from({ length: 11 }, () => randomUUID()))).status).toBe(400);
-  const result = await (await lookup([user, randomUUID()])).json();
+  available();
+  expect((await lookup('   ')).status).toBe(400);
+  expect((await lookup('', 'bad')).status).toBe(400);
+  expect((await lookup('q', 'all', 0)).status).toBe(400);
+  expect((await matches('not-found@example.org')).accounts).toHaveLength(0);
+  expect(outbound).not.toHaveBeenCalled();
+  const response = await lookup('owner');
+  expect(response.headers.get('cache-control')).toContain('no-store');
+  const result = await response.json();
   expect(outbound).toHaveBeenCalledTimes(1);
-  expect(result.decisions).toEqual({ [user]: { consent: 'verified', grantedAt: expect.any(Number) } });
+  expect(result.accounts).toMatchObject([{ id: user, consent: 'verified', status: 'on', grantedAt: expect.any(Number) }]);
   outbound.mockResolvedValueOnce(Response.json({ ...grant(), allowed: false, grantedAt: null }));
-  expect((await (await lookup([user])).json()).decisions[user].consent).toBe('none');
+  expect((await matches('', 'off')).accounts[0].consent).toBe('none');
   outbound.mockResolvedValueOnce(Response.json({ ...grant(), form: 22 }));
-  expect((await (await lookup([user])).json()).decisions[user].consent).toBe('unknown');
+  expect((await matches('', 'unknown')).accounts[0].consent).toBe('unknown');
   await db.exec('UPDATE reminder_permission_budget SET checks = 120');
-  expect((await (await lookup([user])).json()).limited).toBe(true);
+  expect((await matches(email)).limited).toBe(true);
   expect(outbound).toHaveBeenCalledTimes(3);
   expect((await deliveries()).length).toBe(0);
+});
+
+it('separates alerts, confirmed reminders, unknown sender coverage and provider blocks', async () => {
+  await preferences({ reactionReady: true });
+  expect(await report()).toMatchObject({ total: 1, alerts: 1, statuses: { on: 0, unknown: 1 } });
+  available();
+  expect(await report()).toMatchObject({ statuses: { on: 1, unknown: 0 } });
+  available(true);
+  const data = await report();
+  expect(data.statuses).toEqual({ on: 0, pending: 0, off: 0, blocked: 1, unknown: 0 });
+  expect(data.unsubscribes.total).toBe(0);
+  expect(data.provider).toMatchObject({ current: { total: 1 } });
+  expect((await matches('', 'blocked')).accounts[0].restriction).toBe('provider');
+});
+
+it('paginates matching names and excludes non-Google accounts', async () => {
+  await db.exec(`INSERT INTO users (id, email, name, google_id, blocked, created_at)
+    SELECT gen_random_uuid(), 'tester'||n||'@example.org', 'Team Member', n::text, true, now()
+    FROM generate_series(1, 11) n;
+    INSERT INTO users (id, name) VALUES (gen_random_uuid(), 'Team Member')`);
+  const first = await matches('tEam');
+  expect(first.total).toBe(11);
+  expect(first.accounts).toHaveLength(10);
+  const last = await matches('Team', 'blocked', 2);
+  expect(last.accounts).toHaveLength(1);
+  expect(first.accounts.map((item: {id:string}) => item.id)).not.toContain(last.accounts[0].id);
+});
+
+it('keeps restricted test sends out of activity after normal sending resumes', async () => {
+  process.env.REACTLYVE_EMAIL_TEST_RECIPIENT = email;
+  await runEmailBatch();
+  expect(sent()).toHaveLength(1);
+  delete process.env.REACTLYVE_EMAIL_TEST_RECIPIENT;
+  expect((await db.query('SELECT is_test FROM email_deliveries')).rows).toEqual([{ is_test: true }]);
+  const overview = await report();
+  expect(overview.deliveries).toHaveLength(3);
+  for (const row of overview.deliveries) expect(row).toMatchObject({ sent: 0, delivered: 0, failed: 0, rejected: 0 });
+  expect((await matches(email)).accounts[0].sent).toBe(0);
 });
 
 it('checks a newly accepted message without replaying it, limits polling and records a terminal failure', async () => {
@@ -101,13 +168,14 @@ it('checks a newly accepted message without replaying it, limits polling and rec
   const messageId = '<receipt@relay.example.org>';
   outbound.mockResolvedValueOnce(Response.json({ messageId }, { status: 201 }));
   await runEmailBatch();
-  expect((await report()).deliveries).toMatchObject([{ sent: 1, delivered: 0, failed: 0 }]);
+  expect((await report()).deliveries[0]).toMatchObject({ sent: 1, delivered: 0, failed: 0 });
   await db.exec('UPDATE email_deliveries SET next_check_at = now()');
   const check = jest.mocked(getDeliveryOutcome);
-  check.mockImplementationOnce(async (id, matches) => {
+  check.mockImplementationOnce(async (id, matches, filter) => {
     expect(id).toBe(messageId);
     expect(matches(email)).toBe(true);
     expect(matches('other@example.org')).toBe(false);
+    expect(filter).toBe('delivered');
     return null;
   });
   await checkDeliveryReceipt();
@@ -117,13 +185,80 @@ it('checks a newly accepted message without replaying it, limits polling and rec
   await db.exec('UPDATE reminder_permission_budget SET next_delivery_poll = NULL');
   check.mockResolvedValueOnce('failed');
   await checkDeliveryReceipt();
+  expect(check.mock.calls[1][2]).toBe('hardBounces');
   await runEmailBatch();
   expect(sent()).toHaveLength(1);
   const stats = await report();
-  expect(stats.deliveries).toMatchObject([{ kind: 'reaction_ready', sent: 1, failed: 1, delivered: 0 }]);
-  expect(stats.accounts).toMatchObject([{ sent: 1, failures: 1 }]);
+  expect(stats.deliveries[0]).toMatchObject({ kind: 'reaction_ready', sent: 1, failed: 1, delivered: 0 });
+  expect((await matches(email)).accounts).toMatchObject([{ sent: 1, failures: 1 }]);
   expect(JSON.stringify(stats)).not.toContain(messageId);
+  await db.exec("UPDATE email_deliveries SET attempted_at = now() - interval '31 days'");
+  expect((await report()).deliveries[0]).toMatchObject({ sent: 0, failed: 0 });
+  expect((await matches(email)).accounts).toMatchObject([{ sent: 0, failures: 0 }]);
 });
+
+async function dueReceipt() {
+  process.env.REACTLYVE_BREVO_POLL_ONLY = 'true';
+  await runEmailBatch();
+  expect(sent()).toHaveLength(1);
+  await db.exec('UPDATE email_deliveries SET next_check_at = now()');
+}
+
+const advanceReceipt = () => db.exec(`
+  UPDATE reminder_permission_budget SET next_delivery_poll = now();
+  UPDATE email_deliveries SET next_check_at = now() WHERE next_check_at IS NOT NULL`);
+
+it('shares one filtered request across workers, then rechecks delayed delivery after a round', async () => {
+  await dueReceipt();
+  const check = jest.mocked(getDeliveryOutcome);
+  for (const expected of ['delivered', 'hardBounces', 'blocked', 'invalid', 'error']) {
+    await advanceReceipt();
+    const previous = check.mock.calls.length;
+    await Promise.all([checkDeliveryReceipt(), checkDeliveryReceipt()]);
+    expect(check).toHaveBeenCalledTimes(previous + 1);
+    expect(check.mock.calls[previous][2]).toBe(expected);
+  }
+  expect((await db.query(`SELECT check_count, status, next_check_at > now() + interval '14 minutes' AS waiting
+    FROM email_deliveries`)).rows).toEqual([{ status: 'sent', check_count: 5, waiting: true }]);
+  await advanceReceipt();
+  check.mockResolvedValueOnce('delivered');
+  await checkDeliveryReceipt();
+  expect(check.mock.calls[5][2]).toBe('delivered');
+  await advanceReceipt();
+  await checkDeliveryReceipt();
+  expect(check).toHaveBeenCalledTimes(6);
+  expect(await deliveries()).toMatchObject([{ status: 'delivered' }]);
+  expect(sent()).toHaveLength(1);
+});
+
+it('keeps a 429 pause across workers and retries the same filter after the pause', async () => {
+  await dueReceipt();
+  const check = jest.mocked(getDeliveryOutcome);
+  check.mockResolvedValueOnce({ retryAt: new Date(Date.now() + 2 * hour) });
+  await checkDeliveryReceipt();
+  expect((await db.query(`SELECT next_delivery_poll > now() + interval '1 hour' AS waiting
+    FROM reminder_permission_budget`)).rows).toEqual([{ waiting: true }]);
+  await db.exec('UPDATE email_deliveries SET next_check_at = now()');
+  await checkDeliveryReceipt();
+  expect(check).toHaveBeenCalledTimes(1);
+  await advanceReceipt();
+  await checkDeliveryReceipt();
+  expect(check.mock.calls.map(call => call[2])).toEqual(['delivered', 'delivered']);
+  expect(sent()).toHaveLength(1);
+});
+
+it('ends inconclusive polling without guessing a failure or resending', async () => {
+  await dueReceipt();
+  await db.exec('UPDATE email_deliveries SET check_count = 29');
+  await checkDeliveryReceipt();
+  expect((await db.query('SELECT status, next_check_at FROM email_deliveries')).rows)
+    .toEqual([{ status: 'sent', next_check_at: null }]);
+  await advanceReceipt();
+  await checkDeliveryReceipt();
+  expect(getDeliveryOutcome).toHaveBeenCalledTimes(1);
+  expect(sent()).toHaveLength(1);
+});
+
 async function newReaction(status = 'pending') {
   await db.query('INSERT INTO messages VALUES ($1, $2)', [message, user]);
   await db.query('INSERT INTO reactions(id, messageid, videourl, moderation_status) VALUES ($1,$2,$3,$4)',
@@ -133,14 +268,14 @@ async function newReaction(status = 'pending') {
 beforeAll(async () => {
   (query as jest.Mock).mockImplementation((text, args) => db.query(text, args));
   await db.exec(`
-    CREATE TABLE users(id uuid PRIMARY KEY, email text, google_id text, blocked boolean DEFAULT false, created_at timestamp);
+    CREATE TABLE users(id uuid PRIMARY KEY, email text, google_id text, blocked boolean DEFAULT false, created_at timestamp, name text);
     CREATE TABLE messages(id uuid PRIMARY KEY, senderid uuid);
     CREATE TABLE reactions(id uuid PRIMARY KEY, messageid uuid, videourl text, moderation_status text);
   `);
   const migration = readFileSync(join(__dirname, '../../migrations/202612311800_engagement_email.sql'), 'utf8');
   await db.exec(migration);
   await db.exec(migration);
-  for (const file of ['202701010300_email_invitation', '202701010301_email_reporting']) {
+  for (const file of ['202701010300_email_invitation', '202701010301_email_reporting', '202701010600_email_report_scope']) {
     const sql = readFileSync(join(__dirname, '../../migrations/' + file + '.sql'), 'utf8');
     await db.exec(sql);
     await db.exec(sql);
@@ -150,7 +285,7 @@ beforeAll(async () => {
   app.use('/api/webhooks', brevoEvents);
   app.use(express.json());
   app.get('/report', emailReport);
-  app.post('/report/consent', emailConsentReport);
+  app.post('/report/search', searchEmailAccounts);
   app.use('/api/auth/email-preferences', (req, _res, next) => {
     req.user = { id: user, email, google_id: 'google' } as Express.User;
     next();
@@ -173,7 +308,7 @@ beforeEach(async () => {
   delete process.env.REACTLYVE_BREVO_CLIENT_SECRET;
   delete process.env.REACTLYVE_BREVO_POLL_ONLY;
   blocks.mockReset().mockResolvedValue(new Set());
-  jest.mocked(getSenderSuppressionSummary).mockReset().mockResolvedValue(null);
+  jest.mocked(getSenderSuppressionReport).mockReset().mockResolvedValue(null);
   jest.mocked(getDeliveryOutcome).mockReset().mockResolvedValue(null);
   (query as jest.Mock).mockClear();
   outbound.mockReset().mockImplementation(async (url: string) => url.includes('brevo.com')
@@ -223,7 +358,12 @@ it('requires separate alert opt-in and approval, claims once, and permits scanne
   expect(JSON.stringify(sent())).not.toContain('private-video');
   expect(await deliveries()).toEqual([{ kind: 'reaction_ready', status: 'sent', permission: null }]);
   const path = optOut();
-  expect((await http(base + path)).status).toBe(200);
+  const confirm = await http(base + path + '?_se=decorated');
+  expect(confirm.status).toBe(200);
+  expect(confirm.headers.get('referrer-policy')).toBe('no-referrer');
+  const form = await confirm.text();
+  expect(form).toContain('action="' + path + '"');
+  expect(form).not.toContain('decorated');
   expect((await (await preferences()).json()).reactionReady).toBe(true);
   expect((await http(base + path, { method: 'POST', body: 'List-Unsubscribe=One-Click' })).status).toBe(200);
   expect(await (await preferences()).json()).toMatchObject({ reactionReady: false, marketingSuppressed: false });

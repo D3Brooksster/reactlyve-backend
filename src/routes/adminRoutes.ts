@@ -1,6 +1,6 @@
 // src/routes/adminRoutes.ts
 import { Router } from 'express';
-import { emailConsentReport, emailReport } from '../email/reporting';
+import { emailReport, searchEmailAccounts } from '../email/reporting';
 import {
   getAllUsers,
   updateUserRole,
@@ -18,8 +18,8 @@ import {
 
 const router = Router();
 
-router.get('/email-communications', requireAuth, requireAdminRole, emailReport);
-router.post('/email-communications/consent', requireAuth, requireAdminRole, emailConsentReport);
+router.get('/email-communications/overview', requireAuth, requireAdminRole, emailReport);
+router.post('/email-communications/search', requireAuth, requireAdminRole, searchEmailAccounts);
 
 // @route   GET /api/admin/users
 // @desc    Get all users (admin)

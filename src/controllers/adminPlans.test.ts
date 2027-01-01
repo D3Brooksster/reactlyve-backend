@@ -42,8 +42,8 @@ beforeEach(() => {
 
 describe.each([
   ['PUT', '/users/recipient/plan'],
-  ['GET', '/email-communications'],
-  ['POST', '/email-communications/consent'],
+  ['GET', '/email-communications/overview'],
+  ['POST', '/email-communications/search'],
 ])('%s %s', (method, url) => {
   it.each([['unauthenticated', 401], ['guest', 403], ['user', 403]] as const)(
     'blocks a %s caller before loading admin data', async (role, status) => {

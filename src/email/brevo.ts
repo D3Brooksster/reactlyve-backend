@@ -1,3 +1,4 @@
+import { createHmac, randomBytes } from 'node:crypto';
 import { renderEmail, type EmailKind } from './templates';
 
 export type { EmailKind } from './templates';
@@ -160,6 +161,11 @@ export type SenderSuppressionSummary = {
   undated: number;
 };
 
+export type SenderSuppressionReport = {
+  summary: SenderSuppressionSummary;
+  isBlocked: (email: string) => boolean;
+};
+
 type Reason = Exclude<keyof SenderSuppressionCounts, 'total'>;
 type Window = 'recent' | 'older' | 'undated';
 
@@ -181,17 +187,22 @@ function dateWindow(value: unknown, since: number, end: number): Window {
   return at >= since ? 'recent' : 'older';
 }
 
-async function suppressionSnapshot(account: Account): Promise<SenderSuppressionSummary | null> {
+async function suppressionSnapshot(account: Account): Promise<SenderSuppressionReport | null> {
   const at = Date.now();
   const since = at - 30 * 86_400_000;
+  // The short-lived admin index keeps only per-snapshot digests. No addresses,
+  // per-address provider reasons or stable identifiers leave this function.
+  const key = randomBytes(32);
+  const digest = (email: string) => createHmac('sha256', key).update(email.trim().toLowerCase()).digest('hex');
   const rows = new Map<string, { category: Reason; period: Window }>();
   const ok = await readBlockedContacts(account, AbortSignal.timeout(5000), (email, code, date) => {
-    const previous = rows.get(email);
+    const id = digest(email);
+    const previous = rows.get(id);
     const category = reason(code);
     const period = dateWindow(date, since, at);
     // One address contributes at most once. Conflicting rows prove neither
     // the cause nor timing of the block for the affected field.
-    rows.set(email, {
+    rows.set(id, {
       category: previous && previous.category !== category ? 'other' : category,
       period: previous && previous.period !== period ? 'undated' : period,
     });
@@ -200,7 +211,9 @@ async function suppressionSnapshot(account: Account): Promise<SenderSuppressionS
   const current = { total: 0, unsubscribedViaEmail: 0, hardBounce: 0, complaint: 0, other: 0 };
   const recent = { ...current };
   let undated = 0;
-  for (const { category, period } of rows.values()) {
+  const ids = new Set<string>();
+  for (const [id, { category, period }] of rows) {
+    ids.add(id);
     current.total++;
     current[category]++;
     if (period === 'undated') undated++;
@@ -210,16 +223,19 @@ async function suppressionSnapshot(account: Account): Promise<SenderSuppressionS
     }
   }
   return {
-    sender: account.from, asOf: new Date(at).toISOString(), coverage: 'current-suppressions',
-    current, since: new Date(since).toISOString(), recent, undated,
+    summary: {
+      sender: account.from, asOf: new Date(at).toISOString(), coverage: 'current-suppressions',
+      current, since: new Date(since).toISOString(), recent, undated,
+    },
+    isBlocked: email => ids.has(digest(email)),
   };
 }
 
-// Admin reads share a short-lived aggregate only. The worker always calls
+// Admin reads share a short-lived snapshot only. The worker always calls
 // blockedBySender() directly, including while this cache is populated.
-let summaryCache: { account: Account; expires: number; result: Promise<SenderSuppressionSummary | null> } | undefined;
+let summaryCache: { account: Account; expires: number; result: Promise<SenderSuppressionReport | null> } | undefined;
 
-export async function getSenderSuppressionSummary(): Promise<SenderSuppressionSummary | null> {
+export async function getSenderSuppressionReport(): Promise<SenderSuppressionReport | null> {
   const account = configuration();
   if (!account) return null;
   const previous = summaryCache?.account;
@@ -233,6 +249,10 @@ export async function getSenderSuppressionSummary(): Promise<SenderSuppressionSu
   const result = await entry.result;
   if (!result) entry.expires = Date.now() + 15_000;
   return result;
+}
+
+export async function getSenderSuppressionSummary(): Promise<SenderSuppressionSummary | null> {
+  return (await getSenderSuppressionReport())?.summary ?? null;
 }
 
 // Keep the provider's exact ID, including angle brackets. Never query an
@@ -254,45 +274,41 @@ function pauseEventReads(headers: Headers) {
   eventsPausedUntil = Math.max(eventsPausedUntil, now + 60_000, resetAt, Number.isFinite(retryAt) ? retryAt : 0);
 }
 
-// Only call for the provider ID saved from this app's successful submission.
-// The events API supports a single event filter, so checking each possible
-// outcome separately would consume the shared five-request minute allowance.
-// Inspect delivery states only. Never persist or forward raw event details.
+// Brevo accepts one event filter per request. Keep this allowlist limited to
+// final delivery states. A soft bounce or deferral can still be delivered.
+export const deliveryEvents = ['delivered', 'hardBounces', 'blocked', 'invalid', 'error'] as const;
+
 export async function getDeliveryOutcome(
   messageId: string, recipientKeyMatches: (email: string) => boolean,
-): Promise<'delivered' | 'failed' | null> {
+  event: typeof deliveryEvents[number],
+): Promise<'delivered' | 'failed' | { retryAt: Date } | null> {
   const account = configuration();
-  if (!account || !validMessageId(messageId) || Date.now() < eventsPausedUntil) return null;
+  if (!account || !validMessageId(messageId) || !deliveryEvents.includes(event)) return null;
+  if (Date.now() < eventsPausedUntil) return { retryAt: new Date(eventsPausedUntil) };
   const scope = 'transactional.email:read';
   const signal = AbortSignal.timeout(5000);
   const headers = await authorize(account, scope);
   if (!headers || signal.aborted) return null;
   const limit = 100;
-  const query = new URLSearchParams({ messageId, days: '30', limit: String(limit) });
+  const query = new URLSearchParams({ messageId, event, days: '30', limit: String(limit) });
   try {
     const response = await fetch(eventsEndpoint + '?' + query, { ...privateRequest, method: 'GET', headers, signal });
     if (response.status !== 200) {
       if (response.status === 401) invalidate(scope, headers);
       if (response.status === 429) pauseEventReads(response.headers);
-      await response.body?.cancel();
-      return null;
+      await response.body?.cancel().catch(() => {});
+      return response.status === 429 ? { retryAt: new Date(eventsPausedUntil) } : null;
     }
     const { events } = await response.json();
-    // A full page may be truncated. Reject contradictory or mismatched
-    // reports in their entirety, even when one event looks like a match.
-    if (!Array.isArray(events) || events.length >= limit) return null;
-    let delivered = false;
-    let failed = false;
+    // Never accept a partial report or a response that ignored either filter.
+    if (!Array.isArray(events) || !events.length || events.length >= limit) return null;
     for (const row of events) {
-      if (row?.messageId !== messageId || typeof row.event !== 'string' ||
+      if (row?.messageId !== messageId || row.event !== event ||
           (row.from !== undefined && row.from.trim().toLowerCase() !== account.from)) return null;
       const email = row.email.trim().toLowerCase();
       if (email.length > 254 || !emailAddress.test(email) || recipientKeyMatches(email) !== true) return null;
-      if (row.event === 'delivered') delivered = true;
-      if (['hardBounces', 'blocked', 'invalid', 'error'].includes(row.event)) failed = true;
     }
-    if (delivered === failed) return null;
-    return delivered ? 'delivered' : 'failed';
+    return event === 'delivered' ? 'delivered' : 'failed';
   } catch {
     return null;
   }
