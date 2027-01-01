@@ -314,15 +314,15 @@ export async function getDeliveryOutcome(
   }
 }
 
-// Only an opaque token from the worker may appear in an unsubscribe link or header.
-const unsubscribeLink = /^https:\/\/api\.reactlyve\.com\/api\/email\/unsubscribe\/[a-f0-9]{64}$/;
 const uuid = /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/;
 
 export async function sendBrevo(input: Delivery): Promise<'sent' | 'rejected' | 'unknown'> {
   const config = configuration();
   const { kind, email, unsubscribeUrl, deliveryId } = input;
-  if (!config || !unsubscribeLink.test(unsubscribeUrl) || !uuid.test(deliveryId) ||
-      email.length > 254 || !emailAddress.test(email)) return 'rejected';
+  if (!config || !uuid.test(deliveryId) || email.length > 254 || !emailAddress.test(email)) return 'rejected';
+  // Validate the link shared by both bodies and the one-click header before authorisation.
+  const content = renderEmail(kind, unsubscribeUrl);
+  if (!content) return 'rejected';
   const scope = 'transactional.email:write';
   const headers = await authorize(config, scope);
   if (!headers) return 'rejected';
@@ -338,7 +338,7 @@ export async function sendBrevo(input: Delivery): Promise<'sent' | 'rejected' | 
       'List-Unsubscribe-Post': 'List-Unsubscribe=One-Click',
       idempotencyKey: deliveryId,
     },
-    ...renderEmail(kind, unsubscribeUrl),
+    ...content,
   };
 
   try {

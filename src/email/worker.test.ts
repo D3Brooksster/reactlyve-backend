@@ -37,7 +37,15 @@ const grant = (hoursAgo = 48) => ({ site: acceptThisSite, form: 4, privacy: 7, p
 let server: Server;
 let base: string;
 const sent = () => outbound.mock.calls.filter(([url]) => url.includes('brevo.com')).map(([, init]) => JSON.parse(init.body));
-const optOut = () => new URL(sent()[0].headers['List-Unsubscribe'].slice(1, -1)).pathname;
+function optOutPath(label: string) {
+  const { headers, htmlContent, textContent } = sent()[0];
+  expect(headers['List-Unsubscribe-Post']).toBe('List-Unsubscribe=One-Click');
+  expect(headers['List-Unsubscribe']).toMatch(/^<https:\/\/api\.reactlyve\.com\/api\/email\/unsubscribe\/[a-f0-9]{64}>$/);
+  const url = headers['List-Unsubscribe'].slice(1, -1);
+  expect(htmlContent).toContain(`href="${url}">${label}</a>`);
+  expect(textContent.split('\n\n')).toContain(`${label}\n${url}`);
+  return new URL(url).pathname;
+}
 async function event(type: string, tags: string[] = [], auth = webhook) {
   return http(base + '/api/webhooks/brevo', { method: 'POST', headers: {
     'Content-Type': 'application/json', Authorization: 'Bearer ' + auth },
@@ -357,7 +365,7 @@ it('requires separate alert opt-in and approval, claims once, and permits scanne
   expect(sent()[0]).toMatchObject({ subject: 'Your reaction is ready to watch' });
   expect(JSON.stringify(sent())).not.toContain('private-video');
   expect(await deliveries()).toEqual([{ kind: 'reaction_ready', status: 'sent', permission: null }]);
-  const path = optOut();
+  const path = optOutPath('Turn off reaction alerts');
   const confirm = await http(base + path + '?_se=decorated');
   expect(confirm.status).toBe(200);
   expect(confirm.headers.get('referrer-policy')).toBe('no-referrer');
@@ -401,7 +409,8 @@ it('checks the reviewed grant at 48h, records delivery and keeps an unsubscribe 
   expect(await deliveries()).toMatchObject([{ kind: 'getting_started', status: 'sent', permission: { form: 4, privacy: 7 } }]);
   expect((await event('delivered', sent()[0].tags)).status).toBe(204);
   expect(await deliveries()).toMatchObject([{ status: 'delivered' }]);
-  expect((await http(base + optOut(), { method: 'POST' })).status).toBe(200);
+  const path = optOutPath('Unsubscribe from marketing emails');
+  expect((await http(base + path, { method: 'POST' })).status).toBe(200);
   expect((await (await preferences()).json()).marketingSuppressed).toBe(true);
   await db.exec('DELETE FROM users');
   expect(await deliveries()).toEqual([]);
@@ -563,7 +572,7 @@ it('does not exceed two promotional attempts per address within 30 days', async 
   expect(outbound).not.toHaveBeenCalled();
 });
 
-it('sends just one seven-day suggestion even if more reactions arrive', async () => {
+it('sends one seven-day suggestion despite later reactions and keeps alerts on after marketing opt-out', async () => {
   await db.exec("UPDATE users SET created_at=now()-interval '10 days'");
   await db.query('INSERT INTO messages VALUES ($1,$2)', [message, user]);
   await db.query(`INSERT INTO reactions(id, messageid, videourl, moderation_status, first_ready_at)
@@ -575,6 +584,14 @@ it('sends just one seven-day suggestion even if more reactions arrive', async ()
   await runEmailBatch();
   expect(sent()).toHaveLength(1);
   expect(await deliveries()).toMatchObject([{ kind: 'next_surprise', status: 'sent' }]);
+  const path = optOutPath('Unsubscribe from marketing emails');
+  expect(await (await preferences({ reactionReady: true })).json())
+    .toMatchObject({ reactionReady: true, marketingSuppressed: false });
+  const response = await http(base + path, {
+    method: 'POST', body: new URLSearchParams({ 'List-Unsubscribe': 'One-Click' }),
+  });
+  expect(response.status).toBe(200);
+  expect(await (await preferences()).json()).toMatchObject({ available: true, reactionReady: true, marketingSuppressed: true });
 });
 
 it('fails closed on wrong purpose, version, site, unverifiable time or unavailable permission', async () => {
@@ -608,7 +625,8 @@ it('rejects stale webhook credentials in poll-only mode without changing prefere
   expect(await deliveries()).toMatchObject([{ status: 'sent' }]);
   expect(await (await preferences()).json()).toMatchObject({ reactionReady: true, marketingSuppressed: false });
   // Reactlyve's direct opt-out remains available when the webhook is closed.
-  expect((await http(base + optOut(), { method: 'POST' })).status).toBe(200);
+  const path = optOutPath('Turn off reaction alerts');
+  expect((await http(base + path, { method: 'POST' })).status).toBe(200);
   expect((await (await preferences()).json()).reactionReady).toBe(false);
 });
 

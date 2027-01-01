@@ -3,6 +3,7 @@ import {
   sendBrevo, type EmailKind,
 } from './brevo';
 import { acceptThisSite } from '../utils/acceptThis';
+import { escapeHtml, renderEmail } from './templates';
 
 const delivery = {
   kind: 'reaction_ready' as EmailKind,
@@ -25,9 +26,16 @@ afterEach(() => {
   process.env = env;
 });
 
-test('sends only the requested alert with a signed-in dashboard link and separate opt-out', async () => {
+test.each([
+  ['reaction_ready', 'Your reaction is ready to watch', 'Open my dashboard', 'https://reactlyve.com/dashboard'],
+  ['getting_started', 'Need inspiration for your first surprise?', 'Make this idea my own', 'https://reactlyve.com/create?idea=birthday-1'],
+  ['next_surprise', 'Who would you surprise next?', 'Write my invitation', 'https://reactlyve.com/create?idea=long-distance-2'],
+] as const)('%s posts one branded message with equivalent HTML, text and scoped controls', async (kind, subject, action, url) => {
+  const alert = kind === 'reaction_ready';
+  const sender = alert ? from : 'hello@reactlyve.com';
+  process.env.REACTLYVE_EMAIL_FROM = sender;
   expect(brevoConfigured()).toBe(true);
-  expect(await sendBrevo(delivery)).toBe('sent');
+  expect(await sendBrevo({ ...delivery, kind })).toBe('sent');
   expect(fetch).toHaveBeenCalledTimes(1);
   const [endpoint, request] = jest.mocked(fetch).mock.calls[0];
   expect(endpoint).toBe('https://api.brevo.com/v3/smtp/email');
@@ -36,45 +44,71 @@ test('sends only the requested alert with a signed-in dashboard link and separat
     headers: { 'api-key': key, 'Content-Type': 'application/json' },
   });
   const payload = JSON.parse(String(request?.body));
-  expect(payload).toMatchObject({
-    sender: { name: 'Reactlyve', email: from },
+  expect(payload).toEqual({
+    sender: { name: 'Reactlyve', email: sender },
+    replyTo: { name: 'Reactlyve', email: 'support@reactlyve.com' },
     to: [{ email: delivery.email, contactPixelTrackingConsent: false, removeTrackingPixel: true }],
-    tags: ['reactlyve-reaction_ready', 'delivery-' + delivery.deliveryId],
+    subject, htmlContent: expect.any(String), textContent: expect.any(String),
+    tags: ['reactlyve-' + kind, 'delivery-' + delivery.deliveryId],
     headers: {
       'List-Unsubscribe': '<' + delivery.unsubscribeUrl + '>',
       'List-Unsubscribe-Post': 'List-Unsubscribe=One-Click',
       idempotencyKey: delivery.deliveryId,
     },
   });
-  expect(payload.htmlContent).toContain(delivery.unsubscribeUrl);
-  expect(payload.textContent).toContain(delivery.unsubscribeUrl);
-  for (const body of [payload.textContent, payload.htmlContent]) {
-    expect(body).toContain('https://reactlyve.com/dashboard');
-    expect(body).toContain('Turn off reaction alerts');
-    expect(body).not.toMatch(/acceptthis|create|pricing|offer|marketing|<img|\/view\/|passcode/i);
+  const { htmlContent: html, textContent: text } = payload;
+  const reason = alert ? 'You asked Reactlyve to email you when a reaction is ready.'
+    : 'You chose to receive personalised emails based on your Reactlyve activity.';
+  const stop = alert ? 'Turn off reaction alerts' : 'Unsubscribe from marketing emails';
+  const preferences = 'https://acceptthis.co.uk/#preferences/' + acceptThisSite;
+  expect(text.split('\n\n')).toEqual([
+    'Reactlyve', subject, expect.stringMatching(/^\S[^\n]+$/), ...(alert ? [] : [expect.stringMatching(/^“.+”$/)]),
+    `${action}\n${url}`, reason, `${stop}\n${delivery.unsubscribeUrl}`,
+    ...(alert ? [] : [`Manage contact preferences\n${preferences}`]), 'support@reactlyve.com',
+  ]);
+  expect(html).toContain(`<title>${subject}</title>`);
+  expect(html).toMatch(/<h1\b[^>]*>[^<]+<\/h1>/);
+  expect(html).toContain('max-width:560px');
+  expect(html).toContain('color:#b91a43');
+  expect(html).not.toMatch(/<(?:img|script|link|style|iframe)\b|\bsrc=|url\(/i);
+  expect([...html.matchAll(/<a\b[^>]*href="([^"]+)"[^>]*>([^<]+)<\/a>/g)].map(match => match.slice(1))).toEqual([
+    [url, action], [delivery.unsubscribeUrl, stop],
+    ...(alert ? [] : [[preferences, 'Manage contact preferences']]),
+    ['mailto:support@reactlyve.com', 'support@reactlyve.com'],
+  ]);
+  // Compare every visible word, including the fixed example, in reading order.
+  const visible = html.slice(html.indexOf('<body')).replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim();
+  expect(visible).toBe(escapeHtml(text.replace(/^https:\/\/.*$/gm, '').replace(/\s+/g, ' ').trim()));
+  for (const body of [text, html]) {
+    expect(body).not.toMatch(/\/view\/|passcode|private-video|utm_|_se=/i);
     expect(body).not.toContain(delivery.email);
     expect(body).not.toContain(key);
+    if (alert) expect(body).not.toMatch(/acceptthis|create|pricing|offer|marketing/i);
+    else expect(body).not.toContain('Turn off reaction alerts');
   }
 });
 
-test.each([
-  ['getting_started', 'birthday-1', 'Need inspiration for your first surprise?'],
-  ['next_surprise', 'long-distance-2', 'Who would you surprise next?'],
-] as const)('%s sends an editable idea and both marketing controls', async (kind, idea, subject) => {
-  process.env.REACTLYVE_EMAIL_FROM = 'hello@reactlyve.com';
-  expect(await sendBrevo({ ...delivery, kind })).toBe('sent');
-  const payload = JSON.parse(String(jest.mocked(fetch).mock.calls[0][1]?.body));
-  expect(payload.subject).toBe(subject);
-  expect(payload.to).toEqual([{ email: delivery.email, contactPixelTrackingConsent: false, removeTrackingPixel: true }]);
-  expect(payload.tags).toEqual(['reactlyve-' + kind, 'delivery-' + delivery.deliveryId]);
-  for (const body of [payload.textContent, payload.htmlContent]) {
-    expect(body).toContain('https://reactlyve.com/create?idea=' + idea);
-    expect(body).toContain('Unsubscribe from marketing emails');
-    expect(body).toContain('https://acceptthis.co.uk/#preferences/' + acceptThisSite);
-    expect(body).toContain('based on your Reactlyve activity');
-    expect(body).not.toContain('Turn off reaction alerts');
-  }
+test('escapes HTML text and quoted attributes without treating markup as content', () => {
+  expect(escapeHtml(`A&B <"test" 'value'>`)).toBe('A&amp;B &lt;&quot;test&quot; &#39;value&#39;&gt;');
 });
+
+test('keeps a long address in the envelope alone', async () => {
+  const email = 'a'.repeat(64) + '@' + ('b'.repeat(58) + '.').repeat(3) + 'example.test';
+  expect(await sendBrevo({ ...delivery, email })).toBe('sent');
+  const { to, ...message } = JSON.parse(String(jest.mocked(fetch).mock.calls[0][1]?.body));
+  expect(to[0].email).toBe(email);
+  expect(JSON.stringify(message)).not.toContain(email);
+});
+
+test.each(['?utm_source=test', '#fragment', '" onclick="test', '\r\nBcc: test@example.org', '/extra'])(
+  'rejects additions to a valid opt-out before rendering or requesting credentials (%#)', async suffix => {
+    oauth('invalid-link');
+    const unsubscribeUrl = delivery.unsubscribeUrl + suffix;
+    expect(renderEmail(delivery.kind, unsubscribeUrl)).toBeNull();
+    expect(await sendBrevo({ ...delivery, unsubscribeUrl })).toBe('rejected');
+    expect(fetch).not.toHaveBeenCalled();
+  }
+);
 
 test.each([
   ['', from], ['bad key\r\n', from], [key, ''], [key, 'hi@reactlyve.com.fake.test'],
