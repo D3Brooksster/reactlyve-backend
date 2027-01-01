@@ -1,5 +1,13 @@
 # Reactlyve Backend
 
+## Operational readiness
+
+- [PostgreSQL backup and restore](docs/postgres-backup.md) covers Render recovery and a disabled, independently encrypted daily backup job.
+- [Media and key recovery](docs/media-and-key-recovery.md) covers Cloudinary, deletion, configuration and separate key custody.
+- [Email readiness](docs/email-readiness.md) covers consent, delivery and the checks required before the birthday pilot.
+
+For a new one-time start, `POST /api/reactions/init/:messageId` requires the existing link, session and any passcode plus literal `oneTake: true` and `recordingReady: true`. The client asserts readiness only after explicit consent, a successful local audio/video sample and native recording start. Missing readiness returns HTTP 400 before quota or redemption. Repeated starts for the claimed session return 409. Recover by retrying the identical original upload with its existing reaction ID. After approval, release the compatible frontend before enforcing this API change.
+
 This is the backend service for the Reactlyve application, providing API endpoints for user authentication, messaging, profile management, and administrative tasks. It features Google OAuth 2.0 integration, a robust messaging system with media support via Cloudinary, and user role management.
 
 ## Features

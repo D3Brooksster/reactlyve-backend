@@ -1,0 +1,17 @@
+[Unit]
+Description=Reactlyve encrypted PostgreSQL backup
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=reactlyve-backup
+EnvironmentFile=/etc/reactlyve-backup/job.env
+ExecStart=/usr/bin/node /opt/reactlyve-backup/backup.cjs --run
+UMask=0077
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+NoNewPrivileges=true
+LimitCORE=0
+TimeoutStartSec=50min

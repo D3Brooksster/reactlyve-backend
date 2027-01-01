@@ -395,4 +395,30 @@ describe('reaction video persistence', () => {
     expect(remove).toHaveBeenCalledTimes(1);
     expect(remove).toHaveBeenCalledWith(video);
   });
+
+  it('acknowledges a retry racing the original upload and discards only the duplicate', async () => {
+    tx.mockImplementation(async (sql: string) => sql.includes('FROM reactions')
+      ? rows({ videourl: oldVideo, original_videourl: oldVideo, upload_sha256: digest }) : written);
+    const res = response();
+    await uploadReactionVideo(request(), res);
+    expect(res.status).toHaveBeenCalledWith(200);
+    expect(res.json).toHaveBeenCalledWith({ success: true, alreadyUploaded: true });
+    expect(tx).toHaveBeenLastCalledWith('ROLLBACK');
+    expect(tx.mock.calls.some(([sql]) => sql.includes('UPDATE reactions'))).toBe(false);
+    expect(remove).toHaveBeenCalledTimes(1);
+    expect(remove).toHaveBeenCalledWith(video);
+  });
+
+  it('confirms the first recording after a lost commit response without deleting it', async () => {
+    tx.mockImplementation(async (sql: string) => {
+      if (sql === 'COMMIT') throw new Error('connection lost');
+      return sql.includes('FROM reactions') ? rows({ videourl: null }) : written;
+    });
+    read.mockResolvedValueOnce(rows({}));
+    const res = response();
+    await uploadReactionVideo(request(), res);
+    expect(res.status).toHaveBeenCalledWith(200);
+    expect(read).toHaveBeenLastCalledWith(expect.stringContaining('original_videourl = $2'), ['r', video]);
+    expect(remove).not.toHaveBeenCalled();
+  });
 });

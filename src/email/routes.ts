@@ -103,7 +103,10 @@ emailLinks.route('/unsubscribe/:token').all(async (req, res) => {
 });
 
 const verifyBrevo: RequestHandler = (req, res, next) => {
-  const expected = secret('REACTLYVE_BREVO_WEBHOOK_TOKEN');
+  // A shared account can report other senders' bounces and unsubscribes.
+  // Poll-only must close this route even if a previous token is still set.
+  const expected = process.env.REACTLYVE_BREVO_POLL_ONLY === 'true'
+    ? undefined : secret('REACTLYVE_BREVO_WEBHOOK_TOKEN');
   const auth = req.get('Authorization') ?? '';
   if (!expected || !/^Bearer [a-f0-9]{64}$/.test(auth) ||
       !timingSafeEqual(Buffer.from(auth.slice(7)), Buffer.from(expected))) {

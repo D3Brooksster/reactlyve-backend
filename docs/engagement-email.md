@@ -1,5 +1,7 @@
 # Reactlyve email setup
 
+See the [pre-pilot email review](email-readiness.md) for what has been tested locally, the limits of Brevo Free and the controlled inbox checks still needed.
+
 Delivery starts **off**. This implementation does not publish policies, provision Brevo, copy contact lists or activate production. Reactlyve selects the sender account, checks permissions and renders each individual email. Brevo handles delivery. The signup consent service keeps its own sender and credentials.
 
 | Email | Timing and eligibility | Where to switch it off |
@@ -10,7 +12,9 @@ Delivery starts **off**. This implementation does not publish policies, provisio
 
 Both suggestions require the independent **reminders** permission. Only account holders receive email. Each suggestion is attempted once per account at most. No more than two suggestions per address in a rolling 30 days. All three expire 24 hours after their scheduled time. The system never relies on an inferred share, open, view, recipient identity or message contents.
 
-## 1. Deploy with delivery off
+## 1. Install email support for the first time with delivery off
+
+This step applies to the initial email schema rollout only. For the recording readiness release, deploy the compatible frontend before the backend as described in the [release notes](../README.md#operational-readiness).
 
 - Deploy the backend first. It applies `202612311800_engagement_email.sql` at startup. Keep migrations in the repository root. Deploy the frontend and verify signup, Profile and sharing still work with the sender disabled. Use PostgreSQL in UTC.
 - Check the privacy notice and data processing arrangements before launch. Explain the sender notification control, the two activity triggers and frequency, which providers receive data, how to withdraw, record retention and any tracking. Publishing a revised privacy notice or permission form pauses **all** previous AcceptThis permissions pending a new decision.
@@ -27,7 +31,7 @@ Use server-side secrets only. Generate independent 32-byte random values encoded
 | `REACTLYVE_BREVO_API_KEY` | Alternative dedicated API key only if both OAuth fields are absent |
 | `REACTLYVE_EMAIL_FROM` | Verified bare sender, e.g. `hello@mail.reactlyve.com`. Replies go to support@reactlyve.com. |
 | `REACTLYVE_EMAIL_HASH_KEY` | Stable secret for matching opt-outs. Back it up securely. Changing it without migrating existing suppressions breaks those matches. |
-| `REACTLYVE_BREVO_POLL_ONLY` | Set to `true` in a shared account. Brevo's blocked contacts are checked for this sender before each due batch. An unavailable or inconsistent list stops the batch. |
+| `REACTLYVE_BREVO_POLL_ONLY` | Set to `true` in a shared account. This rejects incoming Brevo webhooks even if an old token is still set. Brevo's blocked contacts are checked for this sender before each due batch. An unavailable or inconsistent list stops the batch. |
 | `REACTLYVE_BREVO_WEBHOOK_TOKEN` | Only for an isolated event stream. Leave unset in sender-only mode. |
 | `REACTLYVE_EMAIL_TEST_RECIPIENT` | Optional exact address for an isolated rollout. Remove for a normal audience. An empty value blocks all delivery. |
 | `REACTLYVE_EMAIL_ENABLED` | Set to `true` only when ready for requested alerts. Missing or invalid sender settings keep delivery off. |

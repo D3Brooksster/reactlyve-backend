@@ -130,10 +130,10 @@ describe('share link removal', () => {
 
 describe('one-time reaction initialization', () => {
   const request = (sessionid = 's', linkId: string | null = 'link') => ({
-    params: { messageId: 'm' }, body: { sessionid, linkId }
+    params: { messageId: 'm' }, body: { sessionid, linkId, oneTake: true, recordingReady: true }
   } as unknown as Request);
 
-  function setup({ monthly = 1, perMessage = 1, fail = '', missLinkUpdate = false, specialUsed = null as number | null } = {}) {
+  function setup({ monthly = 1, perMessage = 1, fail = '', missLinkUpdate = false, specialUsed = null as number | null, onetime = true } = {}) {
     const redemptions = new Map<string, string | null>();
     const reactions = new Map<string, string>();
     tx.mockImplementation(async (sql: string, args: string[]) => {
@@ -147,7 +147,7 @@ describe('one-time reaction initialization', () => {
         return written;
       }
       if (sql.includes('FROM message_links')) return rows({
-        onetime: true, viewed: redemptions.has(args[0]), redeemed_reaction_id: redemptions.get(args[0])
+        onetime, viewed: redemptions.has(args[0]), redeemed_reaction_id: redemptions.get(args[0])
       });
       if (sql.includes('SELECT id FROM reactions')) {
         const id = reactions.get(args[1]);
@@ -177,6 +177,54 @@ describe('one-time reaction initialization', () => {
     await initReaction(request(''), res);
     expect(res.status).toHaveBeenCalledWith(400);
     expect(pool.connect).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    { recordingReady: undefined }, { recordingReady: false }, { recordingReady: 'true' },
+    { oneTake: undefined }, { oneTake: false }, { oneTake: 'true' }
+  ])('keeps the one-time link and monthly allowance available for an unready client %j', async flags => {
+    const redemptions = setup();
+    const req = request();
+    Object.assign(req.body, flags);
+    const res = response();
+    await initReaction(req, res);
+    expect(res.status).toHaveBeenLastCalledWith(400);
+    expect(res.json).toHaveBeenLastCalledWith(expect.objectContaining({ code: 'RECORDING_NOT_READY' }));
+    expect(tx.mock.calls.some(([sql]) => /INSERT INTO|UPDATE (messages|users|message_links)/.test(sql))).toBe(false);
+    expect(redemptions.size).toBe(0);
+
+    // Completing the check on the same device still gets the last remaining slot.
+    await initReaction(request(), res);
+    expect(res.status).toHaveBeenLastCalledWith(201);
+    expect(redemptions.get('link')).toBe('reaction-s');
+  });
+
+  it('does not spend the final Special Occasion slot on a failed readiness check', async () => {
+    const redemptions = setup({ monthly: 0, specialUsed: 9 });
+    const req = request();
+    req.body.recordingReady = false;
+    const res = response();
+    await initReaction(req, res);
+    expect(res.status).toHaveBeenLastCalledWith(400);
+    expect(tx.mock.calls.some(([sql]) => /INSERT INTO|UPDATE (messages|users|message_links)/.test(sql))).toBe(false);
+    expect(redemptions.size).toBe(0);
+    await initReaction(request(), res);
+    expect(res.status).toHaveBeenLastCalledWith(201);
+  });
+
+  it('retains legacy idempotent initialization for reusable links', async () => {
+    const redemptions = setup({ onetime: false });
+    const req = request();
+    delete req.body.oneTake;
+    delete req.body.recordingReady;
+    const res = response();
+    await initReaction(req, res);
+    expect(res.status).toHaveBeenLastCalledWith(201);
+    await initReaction(req, res);
+    expect(res.status).toHaveBeenLastCalledWith(200);
+    expect(res.json).toHaveBeenLastCalledWith({ reactionId: 'reaction-s' });
+    expect(redemptions.size).toBe(0);
+    expect(tx.mock.calls.filter(([sql]) => sql.includes('UPDATE users'))).toHaveLength(1);
   });
 
   it.each([{ monthly: 0 }, { perMessage: 0 }])('leaves the link unused at quota %j', async limits => {
@@ -210,7 +258,7 @@ describe('one-time reaction initialization', () => {
     expect(res.status).toHaveBeenCalledWith(500);
   });
 
-  it('returns the same ID after the last slot is used, and rejects another session', async () => {
+  it('does not restart a recording after a lost response or allow another session', async () => {
     setup();
     const res = response();
     await initReaction(request(), res);
@@ -218,8 +266,8 @@ describe('one-time reaction initialization', () => {
     expect(res.json).toHaveBeenLastCalledWith({ reactionId: 'reaction-s' });
     expect(tx).toHaveBeenLastCalledWith('COMMIT');
     await initReaction(request(), res);
-    expect(res.status).toHaveBeenLastCalledWith(200);
-    expect(res.json).toHaveBeenLastCalledWith({ reactionId: 'reaction-s' });
+    expect(res.status).toHaveBeenLastCalledWith(409);
+    expect(res.json).toHaveBeenLastCalledWith(expect.objectContaining({ code: 'REACTION_ALREADY_STARTED' }));
     await initReaction(request('other'), res);
     expect(res.status).toHaveBeenLastCalledWith(403);
     expect(res.json).toHaveBeenLastCalledWith({ error: 'Link expired' });
@@ -229,14 +277,14 @@ describe('one-time reaction initialization', () => {
     expect(read).not.toHaveBeenCalled();
   });
 
-  it('uses the final one-off reaction even when the monthly plan is full, then only permits a replay', async () => {
+  it('uses the final one-off reaction once even when the monthly plan is full', async () => {
     // Nine previous reactions have been deleted. Their slots must remain spent.
     setup({ monthly: 0, perMessage: 10, specialUsed: 9 });
     const res = response();
     await initReaction(request('last', 'first'), res);
     expect(res.status).toHaveBeenLastCalledWith(201);
     await initReaction(request('last', 'first'), res);
-    expect(res.status).toHaveBeenLastCalledWith(200);
+    expect(res.status).toHaveBeenLastCalledWith(409);
     await initReaction(request('other', 'second'), res);
     expect(res.status).toHaveBeenLastCalledWith(403);
     expect(tx).toHaveBeenCalledWith(expect.stringContaining('special_occasion_reactions_used < $2'), ['m', 10]);
@@ -263,7 +311,7 @@ describe('one-time reaction initialization', () => {
     expect(pool.connect).not.toHaveBeenCalled();
   });
 
-  it('only retries the one-time link consumed by that reaction, even when both quotas are full', async () => {
+  it('distinguishes a lost response from a different expired link even when both quotas are full', async () => {
     const redemptions = setup({ monthly: 2, perMessage: 2 });
     const res = response();
     await initReaction(request('a', 'x'), res);
@@ -272,8 +320,8 @@ describe('one-time reaction initialization', () => {
     expect(res.status).toHaveBeenLastCalledWith(201);
     tx.mockClear();
     await initReaction(request('b', 'y'), res);
-    expect(res.status).toHaveBeenLastCalledWith(200);
-    expect(res.json).toHaveBeenLastCalledWith({ reactionId: 'reaction-b' });
+    expect(res.status).toHaveBeenLastCalledWith(409);
+    expect(res.json).toHaveBeenLastCalledWith(expect.objectContaining({ code: 'REACTION_ALREADY_STARTED' }));
     await initReaction(request('a', 'y'), res);
     expect(res.status).toHaveBeenLastCalledWith(403);
     expect(res.json).toHaveBeenLastCalledWith({ error: 'Link expired' });
@@ -285,13 +333,14 @@ describe('one-time reaction initialization', () => {
     expect(tx.mock.calls.some(([sql]) => /INSERT INTO|UPDATE (users|message_links)/.test(sql))).toBe(false);
   });
 
-  it('blocks a second recording start for the same recipient session', async () => {
+  it('blocks a second start even if the client omits the first-take and readiness flags', async () => {
     setup();
     const req = request();
-    req.body.oneTake = true;
     const res = response();
     await initReaction(req, res);
     expect(res.status).toHaveBeenLastCalledWith(201);
+    delete req.body.oneTake;
+    delete req.body.recordingReady;
     await initReaction(req, res);
     expect(res.status).toHaveBeenLastCalledWith(409);
     expect(res.json).toHaveBeenLastCalledWith(expect.objectContaining({ code: 'REACTION_ALREADY_STARTED' }));

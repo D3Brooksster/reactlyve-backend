@@ -6,13 +6,13 @@ import multer from 'multer';
 import { v2 as cloudinary } from 'cloudinary';
 import { query } from '../config/database.config';
 import { inTransaction } from '../utils/transaction';
+import { queueMediaDeletion } from '../jobs/mediaCleanup';
 import { checkMessagePasscode } from '../utils/passcodeAttempts';
 import { readPasscode, sealPasscode } from '../utils/messagePasscodes';
 import crypto from 'crypto';
 import "dotenv/config";
 import { AppUser } from '../entity/User'; // Changed User to AppUser
 import {
-  deleteFromCloudinary,
   uploadToCloudinarymedia,
   uploadVideoToCloudinary,
   generateDownloadUrl
@@ -897,167 +897,91 @@ export const deleteMessageLink = async (req: Request, res: Response): Promise<vo
   }
 };
 
+// Lock the owned message before its reactions, in the same order as uploads.
+// Queue only URLs returned by deletes. If enqueueing fails, the client can
+// retry the entire operation and the media references are still intact.
+async function removeContent(senderId: string | undefined, scope: 'reaction' | 'all' | 'message', id: string) {
+  return inTransaction(async client => {
+    const { rows: [message] } = await client.query(
+      scope === 'reaction'
+        ? `SELECT m.id FROM messages m JOIN reactions r ON r.messageid = m.id
+           WHERE r.id = $1 AND m.senderid = $2 FOR UPDATE OF m`
+        : 'SELECT id FROM messages WHERE id = $1 AND senderid = $2 FOR UPDATE',
+      [id, senderId]
+    );
+    if (!message) return null;
+    const { rows: reactions } = await client.query(
+      `SELECT id FROM reactions WHERE messageid = $1 AND ($2::uuid IS NULL OR id = $2)
+       ORDER BY id FOR UPDATE`,
+      [message.id, scope === 'reaction' ? id : null]
+    );
+    if (!reactions.length && scope === 'reaction') return null;
+    const urls: (string | null)[] = [];
+    if (reactions.length) {
+      const ids = reactions.map(row => row.id);
+      const replies = await client.query(
+        'DELETE FROM replies WHERE reactionid = ANY($1::uuid[]) RETURNING mediaurl', [ids]
+      );
+      const deleted = await client.query(
+        `DELETE FROM reactions WHERE messageid = $1 AND id = ANY($2::uuid[])
+         RETURNING videourl, original_videourl`, [message.id, ids]
+      );
+      if (deleted.rowCount !== ids.length) throw new Error('Reaction removal failed');
+      for (const row of replies.rows) urls.push(row.mediaurl);
+      for (const row of deleted.rows) urls.push(row.videourl, row.original_videourl);
+    }
+    if (scope === 'message') {
+      const { rows: [deleted] } = await client.query(
+        'DELETE FROM messages WHERE id = $1 AND senderid = $2 RETURNING imageurl, original_imageurl',
+        [message.id, senderId]
+      );
+      if (!deleted) throw new Error('Message removal failed');
+      urls.push(deleted.imageurl, deleted.original_imageurl);
+    }
+    await queueMediaDeletion(client, urls);
+    return reactions.length;
+  });
+}
+
 export const deleteAllReactionsForMessage = async (req: Request, res: Response): Promise<void> => {
   const { messageId } = req.params;
-
-  // Validate messageId as UUID
   const uuidRegex = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
   if (typeof messageId !== 'string' || !uuidRegex.test(messageId)) {
     res.status(400).json({ error: 'Invalid Message ID format.' });
     return;
   }
-
   try {
-    // Verify Message Exists
-    const messageExistsResult = await query('SELECT id FROM messages WHERE id = $1 AND senderid = $2', [messageId, (req.user as AppUser | undefined)?.id]);
-    if (messageExistsResult.rows.length === 0) {
+    const count = await removeContent((req.user as AppUser | undefined)?.id, 'all', messageId);
+    if (count === null) {
       res.status(404).json({ error: 'Message not found.' });
       return;
     }
-
-    // Fetch all reactions for the message to get their IDs and videoUrls
-    const reactionsResult = await query('SELECT id, videourl FROM reactions WHERE messageid = $1', [messageId]);
-    const reactionsToDelete = reactionsResult.rows; // Array of { id: reactionId, videourl: videoUrl }
-
-    if (reactionsToDelete.length === 0) {
-      res.status(200).json({ success: true, message: 'No reactions found for this message. Nothing to delete.' });
-      return;
-    }
-
-    // Collect all reaction IDs
-    const reactionIds = reactionsToDelete.map(r => r.id);
-
-    // Gather media URLs from replies for cleanup before deletion
-    let replyMedia: { mediaurl: string }[] = [];
-    if (reactionIds.length > 0) {
-      const replyResult = await query(
-        'SELECT mediaurl FROM replies WHERE reactionid = ANY($1::uuid[]) AND mediaurl IS NOT NULL',
-        [reactionIds]
-      );
-      replyMedia = replyResult.rows;
-      // Delete associated replies for all fetched reactions
-      await query('DELETE FROM replies WHERE reactionid = ANY($1::uuid[])', [reactionIds]);
-    }
-    
-    // Delete all reactions associated with the messageId
-    await query('DELETE FROM reactions WHERE messageid = $1', [messageId]);
-
-    // Attempt to delete associated videos from Cloudinary
-    let cloudinaryDeletionsFailed = false;
-    for (const reaction of reactionsToDelete) {
-      if (reaction.videourl) {
-        try {
-          console.log(`Attempting to delete reaction video from Cloudinary: ${reaction.videourl}`);
-          await deleteFromCloudinary(reaction.videourl);
-          console.log(`Successfully deleted reaction video: ${reaction.videourl}`);
-        } catch (cloudinaryError) {
-          cloudinaryDeletionsFailed = true;
-          console.error(`Failed to delete reaction video ${reaction.videourl} from Cloudinary:`, cloudinaryError);
-          // Log error, but don't fail the entire operation
-        }
-      }
-    }
-
-    for (const rm of replyMedia) {
-      if (rm.mediaurl) {
-        try {
-          await deleteFromCloudinary(rm.mediaurl);
-        } catch (cloudinaryError) {
-          cloudinaryDeletionsFailed = true;
-          console.error(`Failed to delete reply media ${rm.mediaurl} from Cloudinary:`, cloudinaryError);
-        }
-      }
-    }
-
-    let responseMessage = 'All reactions and their replies for the message have been deleted successfully.';
-    if (cloudinaryDeletionsFailed) {
-      responseMessage += ' Some Cloudinary deletions may have failed, check logs.';
-    }
-
-    res.status(200).json({ success: true, message: responseMessage });
-    return;
-
-  } catch (dbError) {
-    console.error(`Error during database operation for message ${messageId} while deleting all reactions:`, dbError);
+    res.status(200).json({ success: true, message: count
+      ? 'All reactions and their replies for the message have been deleted successfully.'
+      : 'No reactions found for this message. Nothing to delete.' });
+  } catch {
+    console.error('Failed to remove reactions and queue their media.');
     res.status(500).json({ error: 'Failed to delete all reactions for the message due to a server error.' });
-    return;
   }
 };
 
 export const deleteReactionById = async (req: Request, res: Response): Promise<void> => {
   const { reactionId } = req.params;
-
-  // Validate reactionId as UUID
   const uuidRegex = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
   if (typeof reactionId !== 'string' || !uuidRegex.test(reactionId)) {
     res.status(400).json({ error: 'Invalid Reaction ID format.' });
     return;
   }
-
   try {
-    // Fetch Reaction to get videoUrl
-    const reactionQueryResult = await query(
-      'SELECT r.videourl FROM reactions r JOIN messages m ON r.messageid = m.id WHERE r.id = $1 AND m.senderid = $2',
-      [reactionId, (req.user as AppUser | undefined)?.id]
-    );
-
-    if (reactionQueryResult.rows.length === 0) {
+    const count = await removeContent((req.user as AppUser | undefined)?.id, 'reaction', reactionId);
+    if (count === null) {
       res.status(404).json({ error: 'Reaction not found.' });
       return;
     }
-    const reactionVideoUrl = reactionQueryResult.rows[0].videourl;
-
-    // Gather reply media URLs before deletion
-    const replyMediaRes = await query(
-      'SELECT mediaurl FROM replies WHERE reactionid = $1 AND mediaurl IS NOT NULL',
-      [reactionId]
-    );
-    const replyMedia = replyMediaRes.rows as { mediaurl: string }[];
-
-    // Database Deletion (Order is Important)
-    // 1. Delete associated replies
-    await query('DELETE FROM replies WHERE reactionid = $1', [reactionId]);
-
-    // 2. Delete the reaction itself
-    await query('DELETE FROM reactions WHERE id = $1', [reactionId]);
-
-    // Cloudinary Deletion
-    let cloudinaryDeletionFailed = false;
-    if (reactionVideoUrl) {
-      try {
-        console.log(`Attempting to delete reaction video from Cloudinary: ${reactionVideoUrl}`);
-        await deleteFromCloudinary(reactionVideoUrl);
-        console.log(`Successfully deleted reaction video: ${reactionVideoUrl}`);
-      } catch (cloudinaryError) {
-        cloudinaryDeletionFailed = true;
-        console.error(`Failed to delete reaction video ${reactionVideoUrl} from Cloudinary:`, cloudinaryError);
-        // Log error, but don't fail the entire operation
-      }
-    }
-
-    for (const rm of replyMedia) {
-      if (rm.mediaurl) {
-        try {
-          await deleteFromCloudinary(rm.mediaurl);
-        } catch (cloudinaryError) {
-          cloudinaryDeletionFailed = true;
-          console.error(`Failed to delete reply media ${rm.mediaurl} from Cloudinary:`, cloudinaryError);
-        }
-      }
-    }
-
-    let responseMessage = 'Reaction and associated replies deleted successfully.';
-    if (cloudinaryDeletionFailed) {
-      responseMessage += ' Cloudinary deletion may have failed, check logs.';
-    }
-
-    res.status(200).json({ success: true, message: responseMessage });
-    return;
-
-  } catch (dbError) {
-    console.error(`Error during database operation for reaction ${reactionId}:`, dbError);
+    res.status(200).json({ success: true, message: 'Reaction and associated replies deleted successfully.' });
+  } catch {
+    console.error('Failed to remove reaction and queue its media.');
     res.status(500).json({ error: 'Failed to delete reaction due to a server error.' });
-    return;
   }
 };
 
@@ -1374,98 +1298,20 @@ export const getReactionById = async (req: Request, res: Response): Promise<void
 
 export const deleteMessageAndReaction = async (req: Request, res: Response): Promise<void> => {
   const { id } = req.params;
+  if (typeof id !== 'string') {
+    res.status(400).json({ error: 'Invalid Message ID format.' });
+    return;
+  }
   try {
-    const messageQueryResult = await query(
-      'SELECT id, imageurl FROM messages WHERE id = $1 AND senderid = $2', [id, (req.user as AppUser | undefined)?.id]
-    );
-    if (messageQueryResult.rows.length === 0) {
+    const count = await removeContent((req.user as AppUser | undefined)?.id, 'message', id);
+    if (count === null) {
       res.status(404).json({ error: 'Message not found' });
       return;
     }
-
-    const message = messageQueryResult.rows[0];
-    const messageId = message.id; // Actual UUID of the message
-    const messageImageUrl = message.imageurl;
-
-    // 2. Fetch Reactions and their videoUrls
-    const reactionsQueryResult = await query('SELECT id, videourl FROM reactions WHERE messageid = $1', [messageId]);
-    const reactions = reactionsQueryResult.rows; // Array of { id: reactionId, videourl: videoUrl }
-
-    const reactionIds = reactions.map(r => r.id);
-    let replyMedia: { mediaurl: string }[] = [];
-    if (reactionIds.length) {
-      const replyRes = await query(
-        'SELECT mediaurl FROM replies WHERE reactionid = ANY($1::uuid[]) AND mediaurl IS NOT NULL',
-        [reactionIds]
-      );
-      replyMedia = replyRes.rows;
-    }
-
-    // 3. Database Deletion (Order is Important)
-    // For each reaction found, delete its associated replies
-    for (const reaction of reactions) {
-      if (reaction.id) {
-        await query('DELETE FROM replies WHERE reactionid = $1', [reaction.id]);
-      }
-    }
-
-    // Delete all reactions associated with the messageId
-    await query('DELETE FROM reactions WHERE messageid = $1', [messageId]);
-
-    // Delete the message itself
-    await query('DELETE FROM messages WHERE id = $1', [messageId]);
-
-    // 4. Cloudinary Deletion (after successful DB deletions)
-    let cloudinaryDeletionsFailed = false;
-    if (messageImageUrl) {
-      try {
-        console.log(`Attempting to delete message image from Cloudinary: ${messageImageUrl}`);
-        await deleteFromCloudinary(messageImageUrl);
-        console.log(`Successfully deleted message image: ${messageImageUrl}`);
-      } catch (cloudinaryError) {
-        cloudinaryDeletionsFailed = true;
-        console.error(`Failed to delete message image ${messageImageUrl} from Cloudinary:`, cloudinaryError);
-        // Log error, but don't fail the entire operation
-      }
-    }
-
-    for (const reaction of reactions) {
-      if (reaction.videourl) {
-        try {
-          console.log(`Attempting to delete reaction video from Cloudinary: ${reaction.videourl}`);
-          await deleteFromCloudinary(reaction.videourl);
-          console.log(`Successfully deleted reaction video: ${reaction.videourl}`);
-        } catch (cloudinaryError) {
-          cloudinaryDeletionsFailed = true;
-          console.error(`Failed to delete reaction video ${reaction.videourl} from Cloudinary:`, cloudinaryError);
-          // Log error, but don't fail the entire operation
-        }
-      }
-    }
-
-    for (const rm of replyMedia) {
-      if (rm.mediaurl) {
-        try {
-          await deleteFromCloudinary(rm.mediaurl);
-        } catch (cloudinaryError) {
-          cloudinaryDeletionsFailed = true;
-          console.error(`Failed to delete reply media ${rm.mediaurl} from Cloudinary:`, cloudinaryError);
-        }
-      }
-    }
-    
-    let responseMessage = 'Message and associated data deleted successfully.';
-    if (cloudinaryDeletionsFailed) {
-        responseMessage += ' Some Cloudinary deletions may have failed, check logs.';
-    }
-
-    res.status(200).json({ success: true, message: responseMessage });
-    return;
-
-  } catch (dbError) {
-    console.error('Error during database operation in deleteMessageAndReaction:', dbError);
+    res.status(200).json({ success: true, message: 'Message and associated data deleted successfully.' });
+  } catch {
+    console.error('Failed to remove message and queue its media.');
     res.status(500).json({ error: 'Failed to delete message and associated data due to a server error.' });
-    return;
   }
 };
 
@@ -1520,7 +1366,7 @@ async function reserveReaction(client: PoolClient, messageId: string, message: Q
 
 export const initReaction = async (req: Request, res: Response): Promise<void> => {
   const { messageId } = req.params;
-  const { sessionid, name, linkId } = req.body;
+  const { sessionid, name, linkId, oneTake, recordingReady } = req.body ?? {};
   if (typeof messageId !== 'string' || !messageId.trim()) {
     res.status(400).json({ error: 'Invalid message ID' });
     return;
@@ -1567,10 +1413,22 @@ export const initReaction = async (req: Request, res: Response): Promise<void> =
       if (link?.onetime && link.viewed && (!existing || link.redeemed_reaction_id !== existing.id)) {
         return { status: 403, body: { error: 'Link expired' } };
       }
-      if (existing && req.body.oneTake === true) {
+      // Recovery sends the original clip to its existing ID. Never issue a
+      // fresh start for a one-time link, even to an older client after a lost response.
+      if (existing && (link?.onetime || oneTake === true)) {
         return { status: 409, body: { code: 'REACTION_ALREADY_STARTED', error: 'This recording has already started.' } };
       }
       if (existing) return { status: 200, body: { reactionId: existing.id } };
+
+      // The browser checks both tracks and the recorder locally after consent.
+      // Require its explicit confirmation before spending any quota or link.
+      // This guards against stale clients. No probe media is sent to the API.
+      if (link?.onetime && (oneTake !== true || recordingReady !== true)) {
+        return {
+          status: 400,
+          body: { code: 'RECORDING_NOT_READY', error: 'Refresh the page and check your camera and microphone before starting.' }
+        };
+      }
 
       if (!(await reserveReaction(client, messageId, message))) {
         return {

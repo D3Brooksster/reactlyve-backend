@@ -1,0 +1,10 @@
+{
+  "Rules": [
+    {
+      "ID": "reactlyve-postgres-30d",
+      "Status": "Enabled",
+      "Filter": { "Prefix": "postgres/" },
+      "Expiration": { "Days": 30 }
+    }
+  ]
+}

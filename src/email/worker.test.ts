@@ -592,6 +592,38 @@ it('fails closed on wrong purpose, version, site, unverifiable time or unavailab
   }
 });
 
+it('rejects stale webhook credentials in poll-only mode without changing preferences or delivery status', async () => {
+  process.env.REACTLYVE_BREVO_POLL_ONLY = 'true';
+  delete process.env.REACTLYVE_REMINDERS_FROM;
+  await preferences({ reactionReady: true });
+  await newReaction('approved');
+  await runEmailBatch();
+  expect(sent()).toHaveLength(1);
+  const tags = sent()[0].tags;
+  (query as jest.Mock).mockClear();
+  expect((await event('hard_bounce')).status).toBe(401);
+  expect((await event('unsubscribed', tags)).status).toBe(401);
+  expect((await event('delivered', tags)).status).toBe(401);
+  expect(query).not.toHaveBeenCalled();
+  expect(await deliveries()).toMatchObject([{ status: 'sent' }]);
+  expect(await (await preferences()).json()).toMatchObject({ reactionReady: true, marketingSuppressed: false });
+  // Reactlyve's direct opt-out remains available when the webhook is closed.
+  expect((await http(base + optOut(), { method: 'POST' })).status).toBe(200);
+  expect((await (await preferences()).json()).reactionReady).toBe(false);
+});
+
+it('never treats engagement events as delivery, an opt-in or an opt-out', async () => {
+  await runEmailBatch();
+  expect(sent()).toHaveLength(1);
+  (query as jest.Mock).mockClear();
+  for (const type of ['opened', 'unique_opened', 'click', 'loadedByProxy']) {
+    expect((await event(type, sent()[0].tags)).status).toBe(204);
+  }
+  expect(query).not.toHaveBeenCalled();
+  expect(await deliveries()).toMatchObject([{ status: 'sent' }]);
+  expect(await (await preferences()).json()).toMatchObject({ reactionReady: false, marketingSuppressed: false });
+});
+
 it('authenticates provider events, blocks before lookup, and never downgrades a hard bounce', async () => {
   expect((await event('unsubscribed', [], 'invalid')).status).toBe(401);
   expect((await event('unsubscribe')).status).toBe(204);

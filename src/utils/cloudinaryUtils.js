@@ -126,29 +126,11 @@ exports.deleteFromCloudinary = (cloudinaryUrl) => {
     }
     const { public_id, resource_type } = extracted;
 
-    if (process.env.NODE_ENV === 'development') {
-      console.log(`Attempting to delete from Cloudinary: public_id='${public_id}', resource_type='${resource_type}'`);
-    }
-
-    cloudinary.uploader.destroy(public_id, { resource_type }, (error, result) => {
-      if (error) {
-        console.error('Error deleting from Cloudinary:', { public_id, resource_type, error });
-        return reject(error);
-      }
-      if (result && result.result !== 'ok' && result.result !== 'not found') {
-        if (process.env.NODE_ENV === 'development') {
-          console.warn('Cloudinary deletion warning:', { public_id, resource_type, result });
-        }
-        if (result.result === 'not found') {
-          if (process.env.NODE_ENV === 'development') {
-            console.log(`Asset with public_id '${public_id}' not found on Cloudinary. Considered as deleted.`);
-          }
-          return resolve(result);
-        }
-        return reject(new Error(`Cloudinary deletion failed: ${result.result}`));
-      }
-      if (process.env.NODE_ENV === 'development') {
-        console.log('Successfully deleted from Cloudinary or asset was not found:', { public_id, resource_type, result });
+    // Ask for CDN invalidation as part of live deletion. Backup versions
+    // require a separate retention process. Keep ambiguous replies queued.
+    cloudinary.uploader.destroy(public_id, { resource_type, invalidate: true }, (error, result) => {
+      if (error || !['ok', 'not found'].includes(result?.result)) {
+        return reject(new Error('Cloudinary deletion was not confirmed'));
       }
       resolve(result);
     });
