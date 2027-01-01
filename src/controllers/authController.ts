@@ -11,14 +11,17 @@ import { googleSessionProof } from '../utils/googleEmail';
 import { planDetails } from '../plans';
 import { AppUser } from '../entity/User'; // Changed User to AppUser
 
-export const generateToken = (user: AppUser, verifiedGoogle = false):string => {
+export const generateToken = (user: AppUser, verifiedGoogle = false, matchedGoogle = false):string => {
     const secret = process.env.JWT_SECRET as string;
     const expiresIn = process.env.JWT_EXPIRES_IN as string;
 
     if (!secret) {
         throw new Error('JWT_SECRET is not defined in environment variables.');
     }
-      const evidence = verifiedGoogle ? { verifiedGoogle: googleSessionProof(user) } : {};
+      // Matching the returning Google account can show a preference link.
+      // Only an authoritative verified address can enrol directly.
+      const evidence = verifiedGoogle ? { verifiedGoogle: googleSessionProof(user) } :
+        matchedGoogle ? { matchedGoogle: googleSessionProof(user) } : {};
       return jwt.sign({ id: user.id, ...evidence }, secret as jwt.Secret, {
         expiresIn: expiresIn as any,
     });
@@ -29,10 +32,10 @@ const cookie: CookieOptions = {
   httpOnly: true, sameSite: 'lax', secure: process.env.NODE_ENV === 'production',
 };
 
-function startSession(res: Response, user: AppUser, verifiedGoogle = false) {
+function startSession(res: Response, user: AppUser, verifiedGoogle = false, matchedGoogle = false) {
   res.clearCookie('pending_signup', signupCookie);
   clearApproval(res);
-  res.cookie('token', generateToken(user, verifiedGoogle), { ...cookie, maxAge: 7 * 864e5 });
+  res.cookie('token', generateToken(user, verifiedGoogle, matchedGoogle), { ...cookie, maxAge: 7 * 864e5 });
 }
 
 export const googleCallback = (req: Request, res: Response) => {
@@ -48,8 +51,8 @@ export const googleCallback = (req: Request, res: Response) => {
     res.redirect(frontend + '/signup');
     return;
   }
-  const info = req.authInfo as { verifiedGoogle?: boolean } | undefined;
-  startSession(res, user, info?.verifiedGoogle === true);
+  const info = req.authInfo as { verifiedGoogle?: boolean; matchedGoogle?: boolean } | undefined;
+  startSession(res, user, info?.verifiedGoogle === true, info?.matchedGoogle === true);
   res.redirect(frontend + '/auth/success');
 };
 

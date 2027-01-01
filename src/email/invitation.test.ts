@@ -31,7 +31,11 @@ const account = { id: randomUUID(), email: 'owner@gmail.com', google_id: 'subjec
 const label = 'Email me personalised reminders.';
 const snapshot = { domain: 'reactlyve.com', form: 5, privacy: 6, days: 365,
   labels: { reminders: label, email: 'News', updates: 'Updates', sms: 'SMS' } };
-const decision = { site: acceptThisSite, purpose: 'reminders', allowed: false, form: 5, privacy: 6, grantedAt: null };
+const decision = { site: acceptThisSite, purpose: 'reminders', allowed: false, form: 5, privacy: 6,
+  grantedAt: null, initial: true, reviewAt: null };
+const paused = { ...decision, initial: false, reviewAt: Date.parse('2026-06-01') };
+const review = { action: 'review', form: 5, privacy: 6 };
+const displays = async () => (await db.query('SELECT user_id, privacy::int FROM email_reminder_reviews')).rows;
 const choice = { action: 'subscribe', form: 5, privacy: 6, reminders: true };
 const writes = () => signup.mock.calls.filter(([request]) => request.method === 'POST');
 const outcome = async () => (await db.query('SELECT status FROM email_invitations')).rows;
@@ -54,7 +58,8 @@ beforeAll(async () => {
     CREATE TABLE messages(id uuid PRIMARY KEY, senderid uuid);
     CREATE TABLE reactions(id uuid PRIMARY KEY, messageid uuid, videourl text, moderation_status text);
   `);
-  for (const file of ['202612311800_engagement_email.sql', '202701010300_email_invitation.sql']) {
+  for (const file of ['202612311800_engagement_email.sql', '202701010300_email_invitation.sql',
+    '202701010800_email_review.sql']) {
     const migration = readFileSync(join(__dirname, '../../migrations', file), 'utf8');
     await db.exec(migration);
     await db.exec(migration);
@@ -81,7 +86,7 @@ beforeEach(async () => {
   provider.mockReset().mockResolvedValue(new Set());
   signup.mockReset().mockImplementation(async request => request.method === 'GET' ? Response.json(snapshot)
     : Response.json({ id: 'first', stamp: Date.now(), revision: 1, expires: null }, { status: 201 }));
-  await db.exec(`TRUNCATE users, email_invitations, email_suppressions, email_deliveries;
+  await db.exec(`TRUNCATE users, email_invitations, email_suppressions, email_deliveries, email_reminder_reviews;
     UPDATE reminder_permission_budget SET checks = 0, bucket = date_trunc('hour', now(), 'UTC'), paused_until = NULL`);
   await db.query(`INSERT INTO users(id, email, google_id, created_at) VALUES($1,$2,$3,'2026-03-01')`,
     [account.id, account.email, account.google_id]);
@@ -103,7 +108,7 @@ it('requires a session, pre-launch Google account, enabled reminder configuratio
   process.env.REACTLYVE_EMAIL_ENABLED = 'false';
   expect((await request()).status).toBe(204);
   process.env.REACTLYVE_EMAIL_ENABLED = 'true';
-  for (const updates of ["created_at = '2026-04-01'", "created_at = '2026-03-01', blocked = true",
+  for (const updates of ["created_at = '2026-03-01', blocked = true",
     'blocked = false, google_id = NULL']) {
     await db.exec('UPDATE users SET ' + updates);
     expect((await request()).status).toBe(204);
@@ -113,6 +118,9 @@ it('requires a session, pre-launch Google account, enabled reminder configuratio
   expect((await request()).status).toBe(204);
   expect(provider).not.toHaveBeenCalled();
   expect(permissions).not.toHaveBeenCalled();
+  expect(signup).not.toHaveBeenCalled();
+  await db.exec("TRUNCATE email_suppressions; UPDATE users SET created_at = '2026-04-01'");
+  expect((await request()).status).toBe(204);
   expect(signup).not.toHaveBeenCalled();
 });
 
@@ -201,6 +209,96 @@ it.each([409, 503])('never retries a retained or uncertain AcceptThis decision (
   expect(writes()).toHaveLength(1);
   expect((await request()).status).toBe(204);
 });
+
+it('claims a paused review once across tabs and sessions, separately from the prior invitation', async () => {
+  await request();
+  expect(await (await request(choice)).json()).toEqual({ status: 'confirmed' });
+  await db.exec("UPDATE email_invitations SET privacy = 5; UPDATE users SET reaction_alerts_since = now()");
+  const alerts = async () => (await db.query('SELECT reaction_alerts_since::text FROM users')).rows;
+  const originalAlerts = await alerts();
+  permissions.mockImplementation(async () => Response.json(paused));
+  signup.mockClear();
+  const offer = await request();
+  expect(offer.headers.get('cache-control')).toContain('no-store');
+  expect(await offer.json()).toEqual({ review: true, form: 5, privacy: 6 });
+  expect(JSON.parse(permissions.mock.calls.at(-1)![1].body)).toEqual({
+    email: account.email, purpose: 'reminders', review: true,
+  });
+  expect(await displays()).toEqual([]);
+  expect(await (await request({ ...review, privacy: 7 })).json()).toEqual({ status: 'unchanged' });
+  const results = await Promise.all([request(review), request(review)]);
+  const statuses = await Promise.all(results.map(r => r.json()));
+  expect(statuses).toEqual(expect.arrayContaining([{ status: 'review' }, { status: 'unchanged' }]));
+  expect(await displays()).toEqual([{ user_id: account.id, privacy: 6 }]);
+  expect((await request(undefined, generateToken(account, true))).status).toBe(204);
+  expect(await (await request(review)).json()).toEqual({ status: 'unchanged' });
+  expect(await outcome()).toEqual([{ status: 'confirmed' }]);
+  expect(await alerts()).toEqual(originalAlerts);
+  expect(signup).not.toHaveBeenCalled();
+  await db.exec('DELETE FROM users');
+  expect(await displays()).toEqual([]);
+});
+
+it('also reviews later signups with a matching Google login without granting direct enrolment', async () => {
+  const matched = generateToken(account, false, true);
+  await request(undefined, matched);
+  expect(await (await request(choice, matched)).json()).toEqual({ status: 'unchanged' });
+  expect(writes()).toHaveLength(0);
+  await db.exec("DELETE FROM email_invitations; UPDATE users SET created_at = '2026-05-01'");
+  permissions.mockImplementation(async () => Response.json(paused));
+  expect((await request(undefined, matched)).status).toBe(200);
+  expect(await (await request(review, matched)).json()).toEqual({ status: 'review' });
+  expect(await outcome()).toEqual([]);
+  expect(writes()).toHaveLength(0);
+});
+
+it('never interprets a missing or withdrawn decision as an invitation or a review', async () => {
+  for (const extra of [{ initial: false }, { initial: undefined, reviewAt: undefined },
+    { initial: true, reviewAt: paused.reviewAt }, { ...paused, privacy: 4 },
+    { ...paused, reviewAt: Date.parse('2025-01-01') }, { ...paused, reviewAt: Date.now() + 60000 },
+    { ...paused, grantedAt: paused.reviewAt, allowed: true }, { ...paused, site: randomUUID() }]) {
+    permissions.mockImplementation(async () => Response.json({ ...decision, ...extra }));
+    expect((await request()).status).toBe(204);
+    expect(await (await request(review)).json()).toEqual({ status: 'unchanged' });
+  }
+  expect(await outcome()).toEqual([]);
+  expect(await displays()).toEqual([]);
+  expect(signup).not.toHaveBeenCalled();
+});
+
+it('does not reveal past preferences to a stale or mismatched login, or accept an arbitrary identity', async () => {
+  permissions.mockImplementation(async () => Response.json(paused));
+  expect((await request(review, '')).status).toBe(401);
+  for (const extra of [{ email: account.email }, { reminders: true }, { privacy: '6' }, { form: 0 }]) {
+    expect((await request({ ...review, ...extra })).status).toBe(400);
+  }
+  for (const session of [generateToken(account), generateToken({ ...account, email: 'other@example.org' }, true),
+    jwt.sign({ id: account.id, verifiedGoogle: googleSessionProof(account), iat: Math.floor(Date.now()/1000) - 601 },
+      process.env.JWT_SECRET!, { expiresIn: '7d' })]) {
+    expect((await request(undefined, session)).status).toBe(204);
+    expect(await (await request(review, session)).json()).toEqual({ status: 'unchanged' });
+  }
+  expect(await displays()).toEqual([]);
+});
+
+it.each(['withdrawn', 'renewed', 'sender', 'stop', 'dismissed', 'unavailable'])(
+  'rechecks before a claim and never silently enrols anyone (%s)', async kind => {
+    await request();
+    permissions.mockImplementation(async () => Response.json(paused));
+    expect(await (await request()).json()).toEqual({ review: true, form: 5, privacy: 6 });
+    if (kind === 'withdrawn') permissions.mockImplementation(async () => Response.json({ ...paused, reviewAt: null }));
+    if (kind === 'renewed') permissions.mockImplementation(async () =>
+      Response.json({ ...paused, allowed: true, grantedAt: Date.now(), reviewAt: null }));
+    if (kind === 'sender') provider.mockResolvedValue(new Set([account.email]));
+    if (kind === 'stop') await db.query('INSERT INTO email_suppressions(recipient_key, all_mail) VALUES ($1,false)',
+      [recipientKey(account.email)]);
+    if (kind === 'dismissed') await request({ action: 'dismiss' });
+    if (kind === 'unavailable') permissions.mockRejectedValue(new Error('offline'));
+    expect((await (await request(review)).json()).status).not.toBe('review');
+    expect((await request()).status).toBe(204);
+    expect(await displays()).toEqual([]);
+    expect(writes()).toHaveLength(0);
+  });
 
 it('limits optional reporting while leaving shared capacity for sign-in and delivery', async () => {
   await db.exec('UPDATE reminder_permission_budget SET checks = 119');

@@ -129,6 +129,7 @@ const migrations = [
   '202701010300_email_invitation.sql',
   '202701010301_email_reporting.sql',
   '202701010600_email_report_scope.sql',
+  '202701010800_email_review.sql',
 ];
 const prepareMessages = migrations.map(file => readFileSync(join(__dirname, '../migrations', file), 'utf8'));
 pool.query(prepareMessages.join('\n')).then(checkPasscodeKey).then(() => {

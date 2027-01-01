@@ -34,6 +34,10 @@ export const requireSession = async (req: Request, res: Response, next: NextFunc
     if (typeof payload.verifiedGoogle === 'string' && typeof payload.iat === 'number' &&
         payload.verifiedGoogle === googleSessionProof(rows[0])) {
       res.locals.googleVerifiedAt = payload.iat * 1000;
+      res.locals.googleSignInAt = res.locals.googleVerifiedAt;
+    } else if (typeof payload.matchedGoogle === 'string' && typeof payload.iat === 'number' &&
+        payload.matchedGoogle === googleSessionProof(rows[0])) {
+      res.locals.googleSignInAt = payload.iat * 1000;
     }
     return next();
   } catch {

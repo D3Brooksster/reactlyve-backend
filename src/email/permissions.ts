@@ -71,18 +71,16 @@ async function backOff(retry: string | null) {
     [Number.isFinite(until.getTime()) ? until.toISOString() : null]);
 }
 
-// A verified negative answer is distinct from an unavailable service. It may
-// reflect a withdrawal or expiry, and never permits overwriting a prior choice.
-export async function currentReminderDecision(email: string, reporting = false) {
+async function readReminder(email: string, mode: 'delivery' | 'report' | 'invitation') {
   const settings = reminderConfig();
   if (!settings || !allowedRecipient(email)) return null;
-  await reservePermissionCheck(reporting);
+  await reservePermissionCheck(mode === 'report');
   let response: Response;
   try {
     response = await fetch(`https://api.acceptthis.co.uk/v1/permissions/${acceptThisSite}`, {
       method: 'POST', signal: AbortSignal.timeout(3500), redirect: 'error', cache: 'no-store',
       headers: { Authorization: `Bearer ${settings.token}`, 'Content-Type': 'application/json' },
-      body: JSON.stringify({ email, purpose: 'reminders' }),
+      body: JSON.stringify({ email, purpose: 'reminders', ...(mode === 'invitation' && { review: true }) }),
     });
   } catch {
     return null;
@@ -100,14 +98,35 @@ export async function currentReminderDecision(email: string, reporting = false) 
     const result = await response.json();
     if (result?.site !== acceptThisSite || result?.purpose !== 'reminders' ||
         result.form !== settings.form || result.privacy !== settings.privacy) return null;
-    const { form, privacy } = settings;
-    if (result.allowed === false && result.grantedAt === null) return { form, privacy, allowed: false, grantedAt: null };
-    if (result.allowed !== true || !Number.isSafeInteger(result.grantedAt) ||
-        result.grantedAt <= 0 || result.grantedAt > Date.now()) return null;
-    return { form, privacy, allowed: true, grantedAt: result.grantedAt as number };
+    return result as Record<string, unknown>;
   } catch {
     return null;
   }
+}
+
+// The invitation-only response can never be used as a grant. A negative
+// sending decision without the explicit history fields is ambiguous.
+export async function reminderInvitationDecision(email: string) {
+  const result = await readReminder(email, 'invitation');
+  if (!result || result.allowed !== false || result.grantedAt !== null) return null;
+  const { initial, reviewAt } = result;
+  if (initial === true && reviewAt === null) return { kind: 'initial' } as const;
+  if (initial === false && typeof reviewAt === 'number' && Number.isSafeInteger(reviewAt) &&
+      reviewAt > 0 && reviewAt <= Date.now()) return { kind: 'review', reviewAt } as const;
+  return null;
+}
+
+// A verified negative answer is distinct from an unavailable service. It may
+// reflect a withdrawal or expiry, and never permits overwriting a prior choice.
+export async function currentReminderDecision(email: string, reporting = false) {
+  const result = await readReminder(email, reporting ? 'report' : 'delivery');
+  if (!result) return null;
+  const form = result.form as number, privacy = result.privacy as number;
+  if (result.allowed === false && result.grantedAt === null) return { form, privacy, allowed: false, grantedAt: null };
+  const { grantedAt } = result;
+  if (result.allowed !== true || typeof grantedAt !== 'number' || !Number.isSafeInteger(grantedAt) ||
+      grantedAt <= 0 || grantedAt > Date.now()) return null;
+  return { form, privacy, allowed: true, grantedAt };
 }
 
 // Never cache a grant or infer one from a signup receipt, a campaign subscription

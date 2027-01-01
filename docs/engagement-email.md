@@ -88,6 +88,16 @@ After a Google sign-in, Reactlyve can show the current optional reminder choice 
 
 Direct enrolment requires a fresh, matching Google verification and an explicit selection. AcceptThis only accepts the first decision. A previous choice, including a withdrawal, must be reviewed in the preference centre. Reactlyve never sends a confirmation link on the user's behalf in this flow.
 
+### Reviewing paused reminders
+
+On a fresh, matching Google sign-in, a returning member can also see a one-time link to review personalised reminders in AcceptThis. This includes people who joined after launch. Their latest verified choice must have enabled reminders on the same form under an earlier Privacy Notice, within the consent period and since account creation. A withdrawal, earlier dismissal, suppression, expired choice or unavailable check skips the review. A negative permission check alone is insufficient.
+
+Release the Reactlyve-specific AcceptThis permission response for `review: true` first. Only the invitation flow requests it. Without the extra fields both prompts stay hidden. Delivery and reporting use the ordinary permission check. Startup applies `202701010800_email_review.sql`. The browser waits until it can show the prompt, then asks Reactlyve to recheck eligibility and reserve the display once per account and notice version. The record contains only the account ID, notice version and timestamp and is removed with the account.
+
+Neither closing the prompt nor opening AcceptThis changes consent or reaction alerts. If the tab closes after the reservation, the prompt may be missed. Members can always use **Profile → Marketing emails** to verify their address and save a new choice in AcceptThis.
+
+### Admin reporting
+
 Open [Admin → Email communications](https://reactlyve.com/admin#email-communications) to check accounts, invitation responses and the past 30 days of email activity.
 
 - The Overview returns totals only. Submit a name or email or select a status to see up to ten matches at a time. Both endpoints require an authenticated admin. Keep request and response bodies out of logs, traces and error reporting. Never put a search in a URL. **Clear** and **Refresh** remove results.

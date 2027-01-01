@@ -37,9 +37,9 @@ passport.use(new GoogleStrategy(
       });
       // Existing accounts keep their stored address, which may no longer
       // match Google's. Pass evidence for this login only, never via the UI.
-      const verifiedGoogle = !!authority && !('pendingSignup' in account) &&
+      const matchedGoogle = !('pendingSignup' in account) &&
         account.google_id === profile.id && account.email === profile.emails?.[0]?.value;
-      return done(null, account, { verifiedGoogle });
+      return done(null, account, { matchedGoogle, verifiedGoogle: !!authority && matchedGoogle });
     } catch (err) {
       return done(err as Error, undefined);
     }

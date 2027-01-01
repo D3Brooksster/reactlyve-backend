@@ -4,31 +4,33 @@ import type { AppUser } from '../entity/User';
 import { loadSignupForm, submitSignupConsent } from '../utils/signupConsent';
 import { blockedBySender } from './brevo';
 import {
-  alertsEnabled, allowedRecipient, currentReminderDecision, recipientKey, reminderConfig, tokenHash,
+  alertsEnabled, allowedRecipient, recipientKey, reminderConfig, reminderInvitationDecision, tokenHash,
 } from './permissions';
 
 type Settings = NonNullable<ReturnType<typeof reminderConfig>>;
 type Outcome = 'confirmed' | 'unchanged' | 'unavailable';
 
-// Only consider accounts that predate the launch. Check again after the
-// provider lookups in case the account or its local opt-out has changed.
-async function eligible(user: AppUser, settings: Settings, key: string, checking: boolean) {
+// The original opt-in is only for accounts that predate the launch. The
+// review is also for later signups, but can never submit a choice for them.
+async function initialEligible(user: AppUser, settings: Settings, key: string, checking: boolean) {
   const { rows } = await query(`
     SELECT FROM users u LEFT JOIN email_invitations i ON i.user_id = u.id
     WHERE u.id = $1 AND u.email = $2 AND u.google_id = $3 AND u.blocked IS NOT TRUE
       AND u.created_at < $4::timestamptz
+      AND NOT EXISTS (SELECT FROM email_reminder_reviews WHERE user_id = u.id)
       AND NOT EXISTS (SELECT FROM email_suppressions WHERE recipient_key = $5)
       AND ${checking ? "i.status = 'checking' AND i.recipient_key = $5" : "(i.status IS NULL OR i.status = 'offered')"}`,
     [user.id, user.email, user.google_id, settings.launch, key]);
   return rows.length > 0;
 }
 
-async function invitationDetails(email: string, settings: Settings) {
+async function invitationDecision(email: string) {
   const blocked = await blockedBySender();
   if (!blocked || blocked.has(email.toLowerCase())) return null;
-  const decision = await currentReminderDecision(email);
-  if (!decision) return null;
-  if (decision.allowed) return 'existing';
+  return reminderInvitationDecision(email);
+}
+
+async function invitationDetails(settings: Settings) {
   const snapshot = await loadSignupForm();
   if (!snapshot || snapshot.form !== settings.form || snapshot.privacy !== settings.privacy ||
       typeof snapshot.labels.reminders !== 'string') return null;
@@ -37,10 +39,42 @@ async function invitationDetails(email: string, settings: Settings) {
   return { snapshot, display, hash: tokenHash(JSON.stringify(display)) };
 }
 
-async function offer(user: AppUser, settings: Settings, key: string) {
-  if (!await eligible(user, settings, key, false)) return;
-  const details = await invitationDetails(user.email, settings);
-  if (!details || details === 'existing' || !await eligible(user, settings, key, false)) return;
+function fresh(at: unknown) {
+  return typeof at === 'number' && at <= Date.now() && at > Date.now() - 10 * 60_000;
+}
+
+// Repeat these conditions in the final INSERT so that a late suppression,
+// account change, dismissal or simultaneous tab can stop the prompt.
+const reviewCandidate = `
+  FROM users u LEFT JOIN email_invitations i ON i.user_id = u.id
+  WHERE u.id = $1 AND u.email = $2 AND u.google_id = $3 AND u.blocked IS NOT TRUE
+    AND (i.status IS NULL OR i.status NOT IN ('dismissed','checking'))
+    AND (i.status IS DISTINCT FROM 'confirmed' OR i.recipient_key <> $4 OR i.privacy < $5)
+    AND NOT EXISTS (SELECT FROM email_suppressions WHERE recipient_key = $4)
+    AND NOT EXISTS (SELECT FROM email_reminder_reviews WHERE user_id = u.id AND privacy = $5)`;
+
+async function prompt(
+  user: AppUser, settings: Settings, key: string, signedInAt: unknown, claim: boolean
+) {
+  const values = [user.id, user.email, user.google_id, key, settings.privacy];
+  const reviewEligible = fresh(signedInAt) &&
+    (await query('SELECT u.id ' + reviewCandidate, values)).rows.length > 0;
+  if (!reviewEligible && (claim || !await initialEligible(user, settings, key, false))) return;
+  const decision = await invitationDecision(user.email);
+  if (!decision) return;
+  if (decision.kind === 'review') {
+    if (!reviewEligible || !fresh(signedInAt)) return;
+    const select = `SELECT u.id, $5::bigint ${reviewCandidate}
+      AND u.created_at <= $6::timestamptz`;
+    const sql = claim ? `INSERT INTO email_reminder_reviews (user_id, privacy)
+      ${select} ON CONFLICT DO NOTHING RETURNING user_id` : select;
+    const { rows } = await query(sql, [...values, new Date(decision.reviewAt).toISOString()]);
+    if (rows.length) return { review: true, form: settings.form, privacy: settings.privacy };
+    return;
+  }
+  if (claim || !await initialEligible(user, settings, key, false)) return;
+  const details = await invitationDetails(settings);
+  if (!details || !await initialEligible(user, settings, key, false)) return;
   const { rows } = await query(`
     INSERT INTO email_invitations (user_id, status, form, privacy, recipient_key, display_hash)
     VALUES ($1, 'offered', $2, $3, $4, $5)
@@ -56,13 +90,13 @@ async function enrol(
 ): Promise<Outcome> {
   // A legacy session, changed address or third-party Google address needs
   // inbox verification in the preference centre. Never send an unsolicited link.
-  const fresh = () => typeof verifiedAt === 'number' && verifiedAt <= Date.now() &&
-    verifiedAt > Date.now() - 10 * 60_000;
-  if (!fresh() || !await eligible(user, settings, key, true)) return 'unchanged';
-  const details = await invitationDetails(user.email, settings);
+  if (!fresh(verifiedAt) || !await initialEligible(user, settings, key, true)) return 'unchanged';
+  const decision = await invitationDecision(user.email);
+  if (!decision || decision.kind !== 'initial') return 'unchanged';
+  const details = await invitationDetails(settings);
   if (!details) return 'unavailable';
-  if (details === 'existing' || hash !== details.hash ||
-      !await eligible(user, settings, key, true) || !fresh()) return 'unchanged';
+  if (hash !== details.hash ||
+      !await initialEligible(user, settings, key, true) || !fresh(verifiedAt)) return 'unchanged';
 
   // AcceptThis's private signup route atomically refuses every retained
   // decision, including withdrawals. Never retry or use a replacement save.
@@ -80,7 +114,8 @@ export const emailInvitation: RequestHandler = async (req, res) => {
     const input = req.body;
     if (!req.is('application/json') || !input || !(
       (input.action === 'dismiss' && Object.keys(input).length === 1) ||
-      (input.action === 'subscribe' && input.reminders === true && Object.keys(input).length === 4 &&
+      (((input.action === 'review' && Object.keys(input).length === 3) ||
+        (input.action === 'subscribe' && input.reminders === true && Object.keys(input).length === 4)) &&
         Number.isSafeInteger(input.form) && input.form > 0 && Number.isSafeInteger(input.privacy) && input.privacy > 0)
     )) {
       res.status(400).json({ error: 'Choose whether to receive personalised reminders.' });
@@ -103,8 +138,16 @@ export const emailInvitation: RequestHandler = async (req, res) => {
       return;
     }
     const key = recipientKey(user.email);
-    if (!post) {
-      const display = await offer(user, settings, key);
+    if (!post || req.body.action === 'review') {
+      if (post && (req.body.form !== settings.form || req.body.privacy !== settings.privacy)) {
+        res.json({ status: 'unchanged' });
+        return;
+      }
+      const display = await prompt(user, settings, key, res.locals.googleSignInAt, post);
+      if (post) {
+        res.json({ status: display && 'review' in display ? 'review' : 'unchanged' });
+        return;
+      }
       if (display) res.json(display);
       else res.status(204).end();
       return;
