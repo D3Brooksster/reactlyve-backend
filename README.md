@@ -205,6 +205,10 @@ The old `requestSignupEmail: true` response remains available to existing
 bundles that omit `preferences`. See the [activation and recovery guide](docs/acceptthis.md)
 for server verification, database changes, Render configuration and token rotation.
 
+The [engagement email guide](docs/engagement-email.md) covers requested reaction
+alerts, the independent `reminders` permission, sender authentication, suppression
+and delivery checks. Brevo delivery is off by default.
+
 For each policy, the backend sends agreement details and either an opaque account
 reference or the account email, never both. Email linking is enabled per policy in
 AcceptThis. When it is required, the API returns `emailRequired: true` on the policy.

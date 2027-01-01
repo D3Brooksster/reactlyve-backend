@@ -147,6 +147,25 @@ describe('optional marketing consent', () => {
     expect(global.fetch).not.toHaveBeenCalled();
   });
 
+  it('accepts the independent reminder choice only on a form that offered it', async () => {
+    const offered = { ...form, labels: { reminders: 'Email me personalised reminders', profiling: 'Profile' } };
+    const selected = { ...preferences, choices: { reminders: true, profiling: false } };
+    marketing.mockResolvedValueOnce(Response.json(offered));
+    db.mockResolvedValueOnce(result({ reference: challenge })).mockResolvedValueOnce({ rowCount: 1 });
+    const res = response();
+    await signupPreferences(request('GET'), res);
+    expect(res.json).toHaveBeenCalledWith(offered);
+    account(evidence, offered);
+    marketing.mockResolvedValueOnce(Response.json({ id: 'first', revision: 1, stamp: Date.now(), expires: null }, { status: 201 }));
+    await signup(request('POST', { agreements, challenge, preferences: selected }), res);
+    expect(JSON.parse(marketing.mock.calls[1][0].body)).toEqual({ ...selected, email: profile.email, confirmed: true });
+    account(evidence, offered);
+    await signup(request('POST', { agreements, challenge, preferences: {
+      ...selected, choices: { reminders: true, profiling: true },
+    } }), response());
+    expect(marketing).toHaveBeenCalledTimes(2);
+  });
+
   it.each([null, { reference: 'previous', authority: 'gmail' }, { reference: challenge, authority: 'other' }])(
     'requests email verification when server evidence is missing or invalid %#', async value => {
       account(value);

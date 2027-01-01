@@ -2,7 +2,7 @@ import { acceptThisSite } from './acceptThis';
 import { requestAcceptThisSignup } from './acceptThisTokens';
 
 type MarketingResult = 'confirmed' | 'requested' | 'unchanged' | 'unavailable';
-const emailOptions = ['email', 'updates'];
+const emailOptions = ['email', 'updates', 'reminders'];
 const purposes = [...emailOptions, 'sms', 'profiling', 'partners'];
 
 function record(value: unknown): value is Record<string, unknown> {

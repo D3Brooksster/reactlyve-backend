@@ -111,8 +111,9 @@ curl -i -X POST -H 'Content-Type: application/json' --data '{}' https://reactlyv
   sign-in alone records no agreement. After Google, only outstanding or
   changed versions and linking modes need another decision. Cancelled attempts
   and returning sign-ins must discard the pre-Google choices.
-- On a fresh Google signup the two supported email choices start unchecked.
-  With neither selected, there is no marketing submission. Cancellation,
+- On a fresh Google signup the configured email choices start unchecked.
+  Email marketing, product updates and [personalised reminders](engagement-email.md)
+  are independent. With none selected, there is no marketing submission. Cancellation,
   policy review and returning sign-in never submit new marketing choices.
 - Passport gets Google UserInfo directly. Only a matching, verified Gmail
   address or a verified account with a Google-hosted domain qualifies.

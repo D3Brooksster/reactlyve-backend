@@ -376,11 +376,11 @@ export const sendMessage = (req: Request, res: Response) => {
         );
         if (link.rowCount !== 1) throw new Error('Message link insert failed');
         const usage = special ? await client.query(
-          `UPDATE users SET special_occasion_credits = special_occasion_credits - 1
+          `UPDATE users SET special_occasion_credits = special_occasion_credits - 1, last_surprise_at = clock_timestamp()
            WHERE id = $1 AND special_occasion_credits > 0`,
           [senderId]
         ) : await client.query(
-          `UPDATE users SET current_messages_this_month = $2,
+          `UPDATE users SET current_messages_this_month = $2, last_surprise_at = clock_timestamp(),
              reactions_received_this_month = CASE WHEN $3 THEN 0 ELSE reactions_received_this_month END,
              last_usage_reset_date = CASE WHEN $3 THEN $4 ELSE last_usage_reset_date END
            WHERE id = $1`,

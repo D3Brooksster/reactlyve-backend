@@ -14,6 +14,8 @@ import messageRoutes from './routes/messageRoutes';
 import userProfileRoutes from './routes/userProfileRoutes';
 import adminRoutes from './routes/adminRoutes';
 import webhookRoutes from './routes/webhookRoutes';
+import { brevoEvents, emailLinks } from './email/routes';
+import { startEmailWorker } from './email/worker';
 
 // Import for cron job
 import cron from 'node-cron';
@@ -42,6 +44,9 @@ app.use('/api', (_req, res, next) => {
 
 // Cloudinary signs the exact request bytes, so its route must run before express.json().
 app.use('/api/webhooks', webhookRoutes);
+// Authenticated by scoped tokens, not by cookies. Email clients POST directly.
+app.use('/api/webhooks', brevoEvents);
+app.use('/api/email', emailLinks);
 app.use(cookieParser());
 app.use('/api', browserAccess(process.env.FRONTEND_URL!));
 app.use(express.json());
@@ -83,6 +88,7 @@ function onListening() {
   }
 
   startMediaCleanup();
+  startEmailWorker();
   startAcceptThisTokenMaintenance();
   schedulePasscodeMigration();
 
@@ -119,6 +125,7 @@ const migrations = [
   '202612281200_acceptthis_tokens.sql',
   '202612291200_passcode_attempts.sql',
   '202612291215_message_passcodes.sql',
+  '202612311800_engagement_email.sql',
 ];
 const prepareMessages = migrations.map(file => readFileSync(join(__dirname, '../migrations', file), 'utf8'));
 pool.query(prepareMessages.join('\n')).then(checkPasscodeKey).then(() => {
